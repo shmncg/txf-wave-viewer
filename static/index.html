@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>台指近全 — 即時 K 線與波浪定位</title>
+  <script
+    src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"
+    onerror="this.onerror=null;this.src='https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';"
+  ></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-main: #0b0e14;
+      --bg-header: #12161f;
+      --bg-pill: #1c2230;
+      --border-subtle: #232a3b;
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --tw-up: #ff3b30;
+      --tw-down: #00c853;
+      --tw-flat: #e2e8f0;
+      --ma5-color: #f59e0b;
+      --ma20-color: #38bdf8;
+      --accent-active: #2563eb;
+      --wave-accent: #a855f7;
+      scrollbar-color: #334155 #0b0e14;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background-color: var(--bg-main);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "PingFang TC", sans-serif;
+      user-select: none;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100dvh;
+    }
+
+    /* 頂部三竹風報價與週期控制列 */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 16px;
+      min-height: 56px;
+      background-color: var(--bg-header);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-wrap: wrap;
+    }
+
+    .quote-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .title-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .symbol-name {
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+    }
+
+    .contract-tag {
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+      background: var(--bg-pill);
+      padding: 2px 7px;
+      border-radius: 4px;
+    }
+
+    .session-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-pill);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background-color: var(--text-muted);
+    }
+
+    .status-dot.live {
+      background-color: #22c55e;
+      box-shadow: 0 0 6px #22c55e;
+      animation: pulse 1.8s infinite ease-in-out;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+
+    .price-box {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      transition: background-color 0.25s ease;
+    }
+
+    .price-box.flash-up {
+      background-color: rgba(255, 59, 48, 0.22);
+    }
+
+    .price-box.flash-down {
+      background-color: rgba(0, 200, 83, 0.22);
+    }
+
+    .live-price {
+      font-size: 1.55rem;
+      font-weight: 800;
+      line-height: 1;
+    }
+
+    .live-change {
+      font-size: 0.95rem;
+      font-weight: 600;
+    }
+
+    .up { color: var(--tw-up); }
+    .down { color: var(--tw-down); }
+    .flat { color: var(--tw-flat); }
+
+    .day-stats {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+    }
+
+    .day-stats span b {
+      color: var(--text-primary);
+      font-weight: 600;
+      margin-left: 3px;
+    }
+
+    /* 右側控制區：波浪開關 + 3 顆週期切換鈕 */
+    .controls-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .wave-toggle-btn {
+      appearance: none;
+      border: 1px solid var(--border-subtle);
+      background-color: var(--bg-main);
+      color: var(--text-secondary);
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+
+    .wave-toggle-btn:hover {
+      color: var(--text-primary);
+      border-color: #3b455e;
+    }
+
+    .wave-toggle-btn.active {
+      background-color: rgba(168, 85, 247, 0.18);
+      border-color: rgba(192, 132, 252, 0.65);
+      color: #e9d5ff;
+    }
+
+    .wave-toggle-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background-color: var(--text-muted);
+    }
+
+    .wave-toggle-btn.active .wave-toggle-dot {
+      background-color: #c084fc;
+      box-shadow: 0 0 6px #c084fc;
+    }
+
+    .tf-switcher {
+      display: inline-flex;
+      background-color: var(--bg-main);
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      gap: 3px;
+    }
+
+    .tf-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 6px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .tf-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .tf-btn.active {
+      background-color: var(--accent-active);
+      color: #ffffff;
+    }
+
+    /* 查價列與波浪進場順序獨立橫條（置於圖表上方，完全不遮擋 K 線） */
+    .subbar {
+      display: flex;
+      flex-direction: column;
+      background-color: #0e121a;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 0.79rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ohlc-strip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 16px;
+      min-height: 27px;
+      flex-wrap: wrap;
+    }
+
+    .legend-time {
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+
+    .legend-ma5 { color: var(--ma5-color); font-weight: 600; }
+    .legend-ma20 { color: var(--ma20-color); font-weight: 600; }
+
+    /* 波浪定位與 Step 1->2->3 進場順序單行橫條 */
+    .wave-panel {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 4px 16px;
+      min-height: 29px;
+      background-color: rgba(18, 22, 31, 0.9);
+      border-top: 1px solid rgba(35, 42, 59, 0.75);
+      flex-wrap: wrap;
+    }
+
+    .wave-panel.hidden {
+      display: none;
+    }
+
+    .wave-left-tags,
+    .wave-right-steps {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* 圖表主容器（100% 淨空無浮動遮擋物） */
+    .chart-stage {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      min-height: 0;
+    }
+
+    #chart-container {
+      width: 100%;
+      height: 100%;
+    }
+
+    .wave-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: rgba(30, 41, 59, 0.85);
+      color: #cbd5e1;
+      border: 1px solid rgba(71, 85, 105, 0.5);
+    }
+
+    .wave-tag.primary {
+      background: rgba(168, 85, 247, 0.18);
+      color: #e9d5ff;
+      border-color: rgba(192, 132, 252, 0.45);
+    }
+
+    .steps-bar {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .step-pill {
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(28, 34, 48, 0.8);
+      color: var(--text-muted);
+      border: 1px solid rgba(51, 65, 85, 0.5);
+    }
+
+    .step-pill.on {
+      background: rgba(234, 179, 8, 0.18);
+      color: #fde047;
+      border-color: rgba(250, 204, 21, 0.55);
+    }
+
+    .step-pill.trigger-long {
+      background: rgba(255, 59, 48, 0.25);
+      color: #fca5a5;
+      border-color: var(--tw-up);
+    }
+
+    .step-pill.trigger-short {
+      background: rgba(0, 200, 83, 0.22);
+      color: #86efac;
+      border-color: var(--tw-down);
+    }
+
+    .step-arrow {
+      color: var(--text-muted);
+      font-size: 0.72rem;
+    }
+
+    .wave-detail-text {
+      font-size: 0.77rem;
+      color: #cbd5e1;
+    }
+
+    .price-chip-trigger {
+      color: #eab308;
+      font-weight: 700;
+    }
+
+    .price-chip-stop {
+      color: #fb923c;
+      font-weight: 700;
+    }
+
+    @media (max-width: 768px) {
+      .day-stats { display: none; }
+      .live-price { font-size: 1.3rem; }
+      .topbar { padding: 6px 10px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="quote-group">
+        <div class="title-box">
+          <span class="symbol-name">台指近全</span>
+          <span id="contract-tag" class="contract-tag">--</span>
+          <span class="session-badge">
+            <span id="status-dot" class="status-dot"></span>
+            <span id="session-text">連線中</span>
+          </span>
+        </div>
+
+        <div id="price-box" class="price-box">
+          <span id="live-price" class="live-price flat">----</span>
+          <span id="live-change" class="live-change flat">-- (--%)</span>
+        </div>
+
+        <div class="day-stats">
+          <span>開<b id="stat-open">--</b></span>
+          <span>高<b id="stat-high">--</b></span>
+          <span>低<b id="stat-low">--</b></span>
+          <span>總量<b id="stat-vol">--</b></span>
+          <span>時間<b id="stat-time">--:--:--</b></span>
+        </div>
+      </div>
+
+      <div class="controls-group">
+        <button
+          type="button"
+          id="wave-toggle-btn"
+          class="wave-toggle-btn active"
+          aria-pressed="true"
+          title="顯示或隱藏 K 線上的波浪虛線與進場順序面板"
+        >
+          <span class="wave-toggle-dot"></span>
+          <span>波浪</span>
+        </button>
+
+        <nav class="tf-switcher" aria-label="K線週期切換">
+          <button type="button" class="tf-btn active" data-tf="5m">5分K</button>
+          <button type="button" class="tf-btn" data-tf="60m">60分K</button>
+          <button type="button" class="tf-btn" data-tf="1d">日K</button>
+        </nav>
+      </div>
+    </header>
+
+    <!-- 獨立查價與波浪進場順序橫條：置於 K 線畫布上方，絕不遮擋任何 K 棒與波浪線 -->
+    <section class="subbar" aria-label="K線查價與波浪狀態列">
+      <div class="ohlc-strip">
+        <span id="lg-time" class="legend-time">----</span>
+        <span>開 <b id="lg-open">--</b></span>
+        <span>高 <b id="lg-high">--</b></span>
+        <span>低 <b id="lg-low">--</b></span>
+        <span>收 <b id="lg-close">--</b></span>
+        <span>量 <b id="lg-vol">--</b></span>
+        <span class="legend-ma5">MA5: <span id="lg-ma5">--</span></span>
+        <span class="legend-ma20">MA20: <span id="lg-ma20">--</span></span>
+      </div>
+
+      <div id="wave-panel" class="wave-panel">
+        <div class="wave-left-tags">
+          <span id="wp-day" class="wave-tag">日K: --</span>
+          <span id="wp-h1" class="wave-tag primary">60分K主浪: --</span>
+          <span id="wp-cur" class="wave-tag">本圖: --</span>
+        </div>
+        <div class="wave-right-steps">
+          <div class="steps-bar">
+            <span id="sp-1" class="step-pill">① 60分轉折區</span>
+            <span class="step-arrow">➔</span>
+            <span id="sp-2" class="step-pill">② 5分小1-2</span>
+            <span class="step-arrow">➔</span>
+            <span id="sp-3" class="step-pill">③ 突破進場</span>
+          </div>
+          <span id="wp-detail" class="wave-detail-text">分析波浪結構中...</span>
+        </div>
+      </div>
+    </section>
+
+    <main class="chart-stage">
+      <div id="chart-container"></div>
+    </main>
+  </div>
+
+  <script>
+    const TW_OFFSET_SEC = 8 * 3600;
+    const COLOR_UP = '#ff3b30';
+    const COLOR_DOWN = '#00c853';
+    const COLOR_VOL_UP = 'rgba(255, 59, 48, 0.45)';
+    const COLOR_VOL_DOWN = 'rgba(0, 200, 83, 0.45)';
+
+    // 支援直接點開本機 index.html (file://) 自動連線至本地 127.0.0.1:8000 後端
+    const IS_FILE_PROTOCOL = location.protocol === 'file:';
+    const API_BASE = IS_FILE_PROTOCOL ? 'http://127.0.0.1:8000' : '';
+    const WS_BASE = IS_FILE_PROTOCOL
+      ? 'ws://127.0.0.1:8000'
+      : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`;
+
+    let currentTf = '5m';
+    let showWave = localStorage.getItem('txf_show_wave') !== '0';
+    let latestOverlays = null;
+
+    let rawBars = [];
+    let ma5Map = new Map();
+    let ma20Map = new Map();
+    let barMap = new Map();
+    let lastDisplayedPrice = null;
+    let lastRefPrice = null;
+    let refPriceLine = null;
+    let triggerPriceLine = null;
+    let stopPriceLine = null;
+    let lastActionLinesKey = '';
+    let flashTimer = null;
+    let isHoveringHistorical = false;
+
+    const container = document.getElementById('chart-container');
+    const chart = LightweightCharts.createChart(container, {
+      layout: {
+        background: { type: 'solid', color: '#0b0e14' },
+        textColor: '#94a3b8',
+        fontSize: 12,
+      },
+      grid: {
+        vertLines: { color: '#161b26' },
+        horzLines: { color: '#161b26' },
+      },
+      crosshair: {
+        mode: LightweightCharts.CrosshairMode.Normal,
+      },
+      rightPriceScale: {
+        borderColor: '#232a3b',
+        scaleMargins: { top: 0.08, bottom: 0.24 },
+      },
+      timeScale: {
+        borderColor: '#232a3b',
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: 7,
+        barSpacing: 9,
+      },
+    });
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: COLOR_UP,
+      downColor: COLOR_DOWN,
+      borderUpColor: COLOR_UP,
+      borderDownColor: COLOR_DOWN,
+      wickUpColor: COLOR_UP,
+      wickDownColor: COLOR_DOWN,
+      priceFormat: { type: 'price', precision: 0, minMove: 1 },
+    });
+
+    const ma5Series = chart.addLineSeries({
+      color: '#f59e0b',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    });
+
+    const ma20Series = chart.addLineSeries({
+      color: '#38bdf8',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    });
+
+    // K 線重疊波浪折線層：已確認波段用虛線 (Dashed)、進行中末段用點線 (Dotted)
+    const waveConfirmedSeries = chart.addLineSeries({
+      color: 'rgba(192, 132, 252, 0.88)',
+      lineWidth: 2,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    });
+
+    const waveDevelopingSeries = chart.addLineSeries({
+      color: 'rgba(250, 204, 21, 0.82)',
+      lineWidth: 2,
+      lineStyle: LightweightCharts.LineStyle.Dotted,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    });
+
+    const volumeSeries = chart.addHistogramSeries({
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'vol',
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    chart.priceScale('vol').applyOptions({
+      scaleMargins: { top: 0.80, bottom: 0.0 },
+    });
+
+    function toChartTime(t, tf) {
+      if (tf === '1d' || typeof t === 'string') return t;
+      return Number(t) + TW_OFFSET_SEC;
+    }
+
+    function formatChartTime(chartTime) {
+      if (typeof chartTime === 'string') return chartTime;
+      if (typeof chartTime === 'object' && chartTime !== null) {
+        const m = String(chartTime.month).padStart(2, '0');
+        const d = String(chartTime.day).padStart(2, '0');
+        return `${chartTime.year}-${m}-${d}`;
+      }
+      const dt = new Date(Number(chartTime) * 1000);
+      const y = dt.getUTCFullYear();
+      const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(dt.getUTCDate()).padStart(2, '0');
+      const hh = String(dt.getUTCHours()).padStart(2, '0');
+      const mm = String(dt.getUTCMinutes()).padStart(2, '0');
+      return `${y}-${m}-${d} ${hh}:${mm}`;
+    }
+
+    function fmtNum(n, digits = 0) {
+      if (n === null || n === undefined || Number.isNaN(Number(n))) return '--';
+      return Number(n).toLocaleString('en-US', {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      });
+    }
+
+    function computeMA(bars, period, tf) {
+      const out = [];
+      const map = new Map();
+      let sum = 0;
+      for (let i = 0; i < bars.length; i++) {
+        sum += bars[i].close;
+        if (i >= period) sum -= bars[i - period].close;
+        if (i >= period - 1) {
+          const ct = toChartTime(bars[i].time, tf);
+          const val = Math.round((sum / period) * 10) / 10;
+          out.push({ time: ct, value: val });
+          map.set(ct, val);
+        }
+      }
+      return { out, map };
+    }
+
+    function updateLegendForTime(chartTime) {
+      const bar = barMap.get(chartTime);
+      if (!bar) return;
+      const isUp = bar.close >= bar.open;
+      const cls = isUp ? 'up' : 'down';
+      document.getElementById('lg-time').textContent = formatChartTime(chartTime);
+      document.getElementById('lg-open').textContent = fmtNum(bar.open);
+      document.getElementById('lg-high').textContent = fmtNum(bar.high);
+      document.getElementById('lg-low').textContent = fmtNum(bar.low);
+      const closeEl = document.getElementById('lg-close');
+      closeEl.textContent = fmtNum(bar.close);
+      closeEl.className = cls;
+      document.getElementById('lg-vol').textContent = fmtNum(bar.volume);
+      const m5 = ma5Map.get(chartTime);
+      const m20 = ma20Map.get(chartTime);
+      document.getElementById('lg-ma5').textContent = m5 !== undefined ? fmtNum(m5, 1) : '--';
+      document.getElementById('lg-ma20').textContent = m20 !== undefined ? fmtNum(m20, 1) : '--';
+    }
+
+    chart.subscribeCrosshairMove((param) => {
+      if (!param || !param.time || !barMap.has(param.time)) {
+        isHoveringHistorical = false;
+        if (rawBars.length > 0) {
+          updateLegendForTime(toChartTime(rawBars.at(-1).time, currentTf));
+        }
+        return;
+      }
+      const latestCt = rawBars.length > 0 ? toChartTime(rawBars.at(-1).time, currentTf) : null;
+      isHoveringHistorical = param.time !== latestCt;
+      updateLegendForTime(param.time);
+    });
+
+    function clearActionPriceLines() {
+      if (triggerPriceLine) {
+        candleSeries.removePriceLine(triggerPriceLine);
+        triggerPriceLine = null;
+      }
+      if (stopPriceLine) {
+        candleSeries.removePriceLine(stopPriceLine);
+        stopPriceLine = null;
+      }
+      lastActionLinesKey = '';
+    }
+
+    function updateActionPriceLines(plan) {
+      if (!showWave || !plan || plan.step < 2 || (!plan.trigger_price && !plan.stop_price)) {
+        clearActionPriceLines();
+        return;
+      }
+      const nextKey = `${plan.direction}|${plan.trigger_price}|${plan.stop_price}`;
+      if (nextKey === lastActionLinesKey) return;
+
+      clearActionPriceLines();
+      lastActionLinesKey = nextKey;
+
+      if (plan.trigger_price) {
+        const dirText = plan.direction === 'SHORT' ? '空單觸發' : '多單觸發';
+        triggerPriceLine = candleSeries.createPriceLine({
+          price: Number(plan.trigger_price),
+          color: '#eab308',
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: dirText,
+        });
+      }
+      if (plan.stop_price) {
+        stopPriceLine = candleSeries.createPriceLine({
+          price: Number(plan.stop_price),
+          color: '#f97316',
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: '失效防守',
+        });
+      }
+    }
+
+    function renderWavePanel(overlays) {
+      const panel = document.getElementById('wave-panel');
+      if (!showWave || !overlays || !overlays.entry_plan) {
+        panel.classList.add('hidden');
+        return;
+      }
+      panel.classList.remove('hidden');
+
+      const plan = overlays.entry_plan;
+      document.getElementById('wp-day').textContent = `${plan.day_bias || '日K'} (${plan.day_wave || '--'})`;
+      document.getElementById('wp-h1').textContent = `60分K: ${plan.h1_wave || '--'}`;
+
+      const curTag = document.getElementById('wp-cur');
+      if (currentTf === '60m') {
+        curTag.style.display = 'none';
+      } else {
+        curTag.style.display = 'inline-flex';
+        const tfLabel = currentTf === '5m' ? '5分K' : '日K';
+        curTag.textContent = `本圖(${tfLabel}): ${overlays.tf_wave_name || '--'}`;
+      }
+
+      const sp1 = document.getElementById('sp-1');
+      const sp2 = document.getElementById('sp-2');
+      const sp3 = document.getElementById('sp-3');
+      sp1.className = `step-pill${plan.step >= 1 ? ' on' : ''}`;
+      sp2.className = `step-pill${plan.step >= 2 ? ' on' : ''}`;
+
+      if (plan.step >= 3) {
+        const cls = plan.direction === 'SHORT' ? 'trigger-short' : 'trigger-long';
+        sp3.className = `step-pill ${cls}`;
+        sp3.textContent = plan.direction === 'SHORT' ? '③ 空單進場!' : '③ 多單進場!';
+      } else {
+        sp3.className = 'step-pill';
+        sp3.textContent = '③ 突破進場';
+      }
+
+      const detailEl = document.getElementById('wp-detail');
+      detailEl.replaceChildren();
+      detailEl.append(document.createTextNode(plan.detail || ''));
+
+      if (plan.step >= 2 && (plan.trigger_price || plan.stop_price)) {
+        if (plan.trigger_price) {
+          detailEl.append(document.createTextNode(' ｜ 觸發 '));
+          const tSpan = document.createElement('span');
+          tSpan.className = 'price-chip-trigger';
+          tSpan.textContent = fmtNum(plan.trigger_price);
+          detailEl.append(tSpan);
+        }
+        if (plan.stop_price) {
+          detailEl.append(document.createTextNode(' / 防守 '));
+          const sSpan = document.createElement('span');
+          sSpan.className = 'price-chip-stop';
+          sSpan.textContent = fmtNum(plan.stop_price);
+          detailEl.append(sSpan);
+        }
+      }
+    }
+
+    function applyWaveOverlays(overlays) {
+      if (overlays) {
+        latestOverlays = overlays;
+      }
+      if (!showWave || !latestOverlays) {
+        waveConfirmedSeries.setData([]);
+        waveDevelopingSeries.setData([]);
+        candleSeries.setMarkers([]);
+        clearActionPriceLines();
+        document.getElementById('wave-panel').classList.add('hidden');
+        return;
+      }
+
+      const cLine = (latestOverlays.confirmed_line || []).map((p) => ({
+        time: toChartTime(p.time, currentTf),
+        value: p.value,
+      }));
+      const dLine = (latestOverlays.developing_line || []).map((p) => ({
+        time: toChartTime(p.time, currentTf),
+        value: p.value,
+      }));
+      waveConfirmedSeries.setData(cLine);
+      waveDevelopingSeries.setData(dLine);
+
+      const markers = (latestOverlays.markers || []).map((m) => ({
+        ...m,
+        time: toChartTime(m.time, currentTf),
+      }));
+      candleSeries.setMarkers(markers);
+
+      updateActionPriceLines(latestOverlays.entry_plan);
+      renderWavePanel(latestOverlays);
+    }
+
+    function syncWaveToggleUI() {
+      const btn = document.getElementById('wave-toggle-btn');
+      btn.classList.toggle('active', showWave);
+      btn.setAttribute('aria-pressed', showWave ? 'true' : 'false');
+      applyWaveOverlays(latestOverlays);
+    }
+
+    document.getElementById('wave-toggle-btn').addEventListener('click', () => {
+      showWave = !showWave;
+      localStorage.setItem('txf_show_wave', showWave ? '1' : '0');
+      syncWaveToggleUI();
+    });
+
+    function renderQuoteHeader(q) {
+      if (!q || !q.price) return;
+      document.getElementById('contract-tag').textContent = q.contract || '近月連續';
+      document.getElementById('session-text').textContent = q.session || '--';
+      const dot = document.getElementById('status-dot');
+      dot.classList.toggle('live', Boolean(q.is_trading));
+
+      const priceEl = document.getElementById('live-price');
+      const changeEl = document.getElementById('live-change');
+      const dirClass = q.change > 0 ? 'up' : q.change < 0 ? 'down' : 'flat';
+      const arrow = q.change > 0 ? '▲ ' : q.change < 0 ? '▼ ' : '';
+      const sign = q.change > 0 ? '+' : '';
+
+      priceEl.textContent = fmtNum(q.price);
+      priceEl.className = `live-price ${dirClass}`;
+      changeEl.textContent = `${arrow}${fmtNum(Math.abs(q.change))} (${sign}${Number(q.pct).toFixed(2)}%)`;
+      changeEl.className = `live-change ${dirClass}`;
+
+      if (lastDisplayedPrice !== null && q.price !== lastDisplayedPrice) {
+        const box = document.getElementById('price-box');
+        box.classList.remove('flash-up', 'flash-down');
+        void box.offsetWidth;
+        box.classList.add(q.price > lastDisplayedPrice ? 'flash-up' : 'flash-down');
+        clearTimeout(flashTimer);
+        flashTimer = setTimeout(() => box.classList.remove('flash-up', 'flash-down'), 350);
+      }
+      lastDisplayedPrice = q.price;
+
+      document.getElementById('stat-open').textContent = fmtNum(q.open);
+      document.getElementById('stat-high').textContent = fmtNum(q.high);
+      document.getElementById('stat-low').textContent = fmtNum(q.low);
+      document.getElementById('stat-vol').textContent = fmtNum(q.volume);
+      document.getElementById('stat-time').textContent = q.updated_at || '--:--:--';
+
+      // 更新昨結參考平盤虛線（僅在參考價變動時重繪）
+      if (q.ref_price > 0 && q.ref_price !== lastRefPrice) {
+        if (refPriceLine) {
+          candleSeries.removePriceLine(refPriceLine);
+        }
+        refPriceLine = candleSeries.createPriceLine({
+          price: q.ref_price,
+          color: 'rgba(148, 163, 184, 0.45)',
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: '參考價',
+        });
+        lastRefPrice = q.ref_price;
+      }
+    }
+
+    async function loadTimeframe(tf, isBackgroundSync = false) {
+      const oldLen = rawBars.length;
+      const prevRange = isBackgroundSync ? chart.timeScale().getVisibleLogicalRange() : null;
+      const wasScrolledBack = Boolean(isBackgroundSync && prevRange && oldLen > 0 && prevRange.to < oldLen - 3);
+      currentTf = tf;
+      document.querySelectorAll('.tf-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.tf === tf);
+      });
+
+      chart.applyOptions({
+        timeScale: {
+          timeVisible: tf !== '1d',
+          secondsVisible: false,
+        },
+      });
+
+      let resp;
+      try {
+        resp = await fetch(`${API_BASE}/api/kbars?tf=${encodeURIComponent(tf)}`, {
+          signal: AbortSignal.timeout(8000),
+        });
+      } catch (err) {
+        document.getElementById('status-dot').classList.remove('live');
+        document.getElementById('session-text').textContent = '未啟動後端 (請執行 start.bat)';
+        return;
+      }
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data.tf !== currentTf) return;
+
+      rawBars = data.candles || [];
+      barMap.clear();
+
+      const candleData = [];
+      const volData = [];
+      for (const b of rawBars) {
+        const ct = toChartTime(b.time, tf);
+        const mapped = {
+          time: ct,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+        };
+        barMap.set(ct, mapped);
+        candleData.push({
+          time: ct,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+        });
+        volData.push({
+          time: ct,
+          value: b.volume,
+          color: b.close >= b.open ? COLOR_VOL_UP : COLOR_VOL_DOWN,
+        });
+      }
+
+      candleSeries.setData(candleData);
+      volumeSeries.setData(volData);
+
+      const ma5 = computeMA(rawBars, 5, tf);
+      const ma20 = computeMA(rawBars, 20, tf);
+      ma5Map = ma5.map;
+      ma20Map = ma20.map;
+      ma5Series.setData(ma5.out);
+      ma20Series.setData(ma20.out);
+
+      applyWaveOverlays(data.wave_overlays);
+      renderQuoteHeader(data.quote);
+
+      if (wasScrolledBack && prevRange) {
+        chart.timeScale().setVisibleLogicalRange(prevRange);
+      } else {
+        chart.timeScale().scrollToRealTime();
+      }
+
+      if (rawBars.length > 0 && !isHoveringHistorical) {
+        updateLegendForTime(toChartTime(rawBars.at(-1).time, tf));
+      }
+    }
+
+    function applyLiveBarUpdate(liveBar) {
+      if (!liveBar) return;
+      const ct = toChartTime(liveBar.time, currentTf);
+      const lastRaw = rawBars.at(-1);
+      const lastCt = lastRaw ? toChartTime(lastRaw.time, currentTf) : null;
+
+      if (lastCt !== null && ct < lastCt) return;
+
+      if (lastRaw && ct === lastCt) {
+        rawBars[rawBars.length - 1] = liveBar;
+      } else {
+        rawBars.push(liveBar);
+      }
+
+      const mapped = {
+        time: ct,
+        open: liveBar.open,
+        high: liveBar.high,
+        low: liveBar.low,
+        close: liveBar.close,
+        volume: liveBar.volume,
+      };
+      barMap.set(ct, mapped);
+
+      candleSeries.update({
+        time: ct,
+        open: liveBar.open,
+        high: liveBar.high,
+        low: liveBar.low,
+        close: liveBar.close,
+      });
+      volumeSeries.update({
+        time: ct,
+        value: liveBar.volume,
+        color: liveBar.close >= liveBar.open ? COLOR_VOL_UP : COLOR_VOL_DOWN,
+      });
+
+      // 即時更新最右端 MA5 / MA20
+      if (rawBars.length >= 5) {
+        let s5 = 0;
+        for (let i = rawBars.length - 5; i < rawBars.length; i++) s5 += rawBars[i].close;
+        const v5 = Math.round((s5 / 5) * 10) / 10;
+        ma5Map.set(ct, v5);
+        ma5Series.update({ time: ct, value: v5 });
+      }
+      if (rawBars.length >= 20) {
+        let s20 = 0;
+        for (let i = rawBars.length - 20; i < rawBars.length; i++) s20 += rawBars[i].close;
+        const v20 = Math.round((s20 / 20) * 10) / 10;
+        ma20Map.set(ct, v20);
+        ma20Series.update({ time: ct, value: v20 });
+      }
+
+      if (!isHoveringHistorical) {
+        updateLegendForTime(ct);
+      }
+    }
+
+    function connectWebSocket() {
+      const ws = new WebSocket(`${WS_BASE}/ws`);
+
+      ws.onopen = () => {
+        if (rawBars.length <= 1) {
+          loadTimeframe(currentTf).catch(() => {});
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.quote) renderQuoteHeader(msg.quote);
+          if (msg.bars && msg.bars[currentTf]) {
+            applyLiveBarUpdate(msg.bars[currentTf]);
+          }
+          if (msg.wave_by_tf && msg.wave_by_tf[currentTf]) {
+            applyWaveOverlays(msg.wave_by_tf[currentTf]);
+          }
+        } catch (err) {
+          console.error('WS parse error:', err);
+        }
+      };
+
+      ws.onclose = () => {
+        document.getElementById('status-dot').classList.remove('live');
+        setTimeout(connectWebSocket, 3000);
+      };
+    }
+
+    document.querySelectorAll('.tf-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.tf !== currentTf) {
+          loadTimeframe(btn.dataset.tf);
+        }
+      });
+    });
+
+    new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) {
+          chart.applyOptions({ width, height });
+        }
+      }
+    }).observe(container);
+
+    syncWaveToggleUI();
+    loadTimeframe('5m').finally(() => {
+      connectWebSocket();
+    });
+    setInterval(() => {
+      loadTimeframe(currentTf, true).catch(() => {});
+    }, 65000);
+  </script>
+</body>
+</html>

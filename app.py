@@ -610,3 +610,6 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         state.clients.discard(ws)
     except Exception:
         state.clients.discard(ws)
+
+
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="root_static")

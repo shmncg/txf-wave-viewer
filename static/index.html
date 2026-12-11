@@ -9,6 +9,7 @@
     src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"
     onerror="this.onerror=null;this.src='https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';"
   ></script>
+  <script src="./cloud_engine.js"></script>
   <style>
     :root {
       color-scheme: dark;
@@ -482,12 +483,14 @@
     const COLOR_VOL_UP = 'rgba(255, 59, 48, 0.45)';
     const COLOR_VOL_DOWN = 'rgba(0, 200, 83, 0.45)';
 
-    // 支援直接點開本機 index.html (file://) 自動連線至本地 127.0.0.1:8000 後端
+    // 自動判斷執行環境：本機伺服器 (127.0.0.1:8000) / 本機檔案 (file://) / 雲端靜態網址 (GitHub Pages)
     const IS_FILE_PROTOCOL = location.protocol === 'file:';
+    const IS_LOCAL_HOST = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
     const API_BASE = IS_FILE_PROTOCOL ? 'http://127.0.0.1:8000' : '';
     const WS_BASE = IS_FILE_PROTOCOL
       ? 'ws://127.0.0.1:8000'
       : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`;
+    let useCloudMode = !IS_LOCAL_HOST && !IS_FILE_PROTOCOL;
 
     let currentTf = '5m';
     let showWave = localStorage.getItem('txf_show_wave') !== '0';
@@ -884,19 +887,33 @@
         },
       });
 
-      let resp;
-      try {
-        resp = await fetch(`${API_BASE}/api/kbars?tf=${encodeURIComponent(tf)}`, {
-          signal: AbortSignal.timeout(8000),
-        });
-      } catch (err) {
-        document.getElementById('status-dot').classList.remove('live');
-        document.getElementById('session-text').textContent = '未啟動後端 (請執行 start.bat)';
-        return;
+      let data = null;
+      if (useCloudMode && window.CloudEngine) {
+        if (!window.CloudEngine.isActive()) {
+          await window.CloudEngine.init(handleLiveTickMessage);
+        }
+        data = window.CloudEngine.getPayload(tf);
+      } else {
+        try {
+          const timeoutMs = IS_FILE_PROTOCOL ? 2500 : 8000;
+          const resp = await fetch(`${API_BASE}/api/kbars?tf=${encodeURIComponent(tf)}`, {
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (!resp.ok) return;
+          data = await resp.json();
+        } catch (err) {
+          if (window.CloudEngine) {
+            useCloudMode = true;
+            await window.CloudEngine.init(handleLiveTickMessage);
+            data = window.CloudEngine.getPayload(tf);
+          } else {
+            document.getElementById('status-dot').classList.remove('live');
+            document.getElementById('session-text').textContent = '未啟動後端 (請執行 start.bat)';
+            return;
+          }
+        }
       }
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (data.tf !== currentTf) return;
+      if (!data || data.tf !== currentTf) return;
 
       rawBars = data.candles || [];
       barMap.clear();
@@ -1010,7 +1027,19 @@
       }
     }
 
+    function handleLiveTickMessage(msg) {
+      if (!msg) return;
+      if (msg.quote) renderQuoteHeader(msg.quote);
+      if (msg.bars && msg.bars[currentTf]) {
+        applyLiveBarUpdate(msg.bars[currentTf]);
+      }
+      if (msg.wave_by_tf && msg.wave_by_tf[currentTf]) {
+        applyWaveOverlays(msg.wave_by_tf[currentTf]);
+      }
+    }
+
     function connectWebSocket() {
+      if (useCloudMode) return;
       const ws = new WebSocket(`${WS_BASE}/ws`);
 
       ws.onopen = () => {
@@ -1021,20 +1050,14 @@
 
       ws.onmessage = (ev) => {
         try {
-          const msg = JSON.parse(ev.data);
-          if (msg.quote) renderQuoteHeader(msg.quote);
-          if (msg.bars && msg.bars[currentTf]) {
-            applyLiveBarUpdate(msg.bars[currentTf]);
-          }
-          if (msg.wave_by_tf && msg.wave_by_tf[currentTf]) {
-            applyWaveOverlays(msg.wave_by_tf[currentTf]);
-          }
+          handleLiveTickMessage(JSON.parse(ev.data));
         } catch (err) {
           console.error('WS parse error:', err);
         }
       };
 
       ws.onclose = () => {
+        if (useCloudMode) return;
         document.getElementById('status-dot').classList.remove('live');
         setTimeout(connectWebSocket, 3000);
       };

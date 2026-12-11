@@ -330,6 +330,12 @@
       border-color: rgba(192, 132, 252, 0.45);
     }
 
+    .wave-tag.running {
+      background: rgba(34, 211, 238, 0.16);
+      color: #67e8f9;
+      border-color: rgba(34, 211, 238, 0.65);
+    }
+
     .steps-bar {
       display: flex;
       align-items: center;
@@ -724,8 +730,13 @@
       panel.classList.remove('hidden');
 
       const plan = overlays.entry_plan;
-      document.getElementById('wp-day').textContent = `${plan.day_bias || '日K'} (${plan.day_wave || '--'})`;
-      document.getElementById('wp-h1').textContent = `60分K: ${plan.h1_wave || '--'}`;
+      const dayEl = document.getElementById('wp-day');
+      const h1El = document.getElementById('wp-h1');
+      dayEl.textContent = `${plan.day_bias || '日K'} (${plan.day_wave || '--'})`;
+      dayEl.className = `wave-tag${(plan.day_wave || '').includes('奔跑') ? ' running' : ''}`;
+
+      h1El.textContent = `60分K: ${plan.h1_wave || '--'}`;
+      h1El.className = `wave-tag ${(plan.h1_wave || '').includes('奔跑') ? 'running' : 'primary'}`;
 
       const curTag = document.getElementById('wp-cur');
       if (currentTf === '60m') {
@@ -733,7 +744,9 @@
       } else {
         curTag.style.display = 'inline-flex';
         const tfLabel = currentTf === '5m' ? '5分K' : '日K';
-        curTag.textContent = `本圖(${tfLabel}): ${overlays.tf_wave_name || '--'}`;
+        const curName = overlays.tf_wave_name || '--';
+        curTag.textContent = `本圖(${tfLabel}): ${curName}`;
+        curTag.className = `wave-tag${curName.includes('奔跑') ? ' running' : ''}`;
       }
 
       const sp1 = document.getElementById('sp-1');

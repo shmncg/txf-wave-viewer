@@ -1,7 +1,7 @@
 /**
  * 台指近全 雲端無伺服器引擎 (GitHub Pages / 靜態網址專用)
  * 結合 seed_history.json 多週歷史基底 + 鉅亨網 CORS 公開端點 (ws.api.cnyes.com) 即時全盤分K/日K與秒級報價，
- * 並於瀏覽器端完整執行 ATR(14) 動態波浪定位 (1-5 / A-B-C) 與 Step 1->2->3 進場順序判斷。
+ * 並於瀏覽器端完整執行 ATR(14) 動態波浪定位 (1-5 / 四大 A-B-C 含奔跑型) 與 Step 1->2->3 進場順序判斷。
  */
 (function () {
   const TW_OFFSET_SEC = 8 * 3600;
@@ -27,7 +27,7 @@
       year: dt.getUTCFullYear(),
       month: dt.getUTCMonth() + 1,
       day: dt.getUTCDate(),
-      weekday: dt.getUTCDay(), // 0=Sun..6=Sat
+      weekday: dt.getUTCDay(),
       hour: dt.getUTCHours(),
       minute: dt.getUTCMinutes(),
       second: dt.getUTCSeconds(),
@@ -67,7 +67,6 @@
     const p = twPartsFromEpoch(startTs);
     const hhmm = p.hour * 100 + p.minute;
     if (hhmm >= 1300 && hhmm < 1345) {
-      // 對齊當日 13:45 (台灣時間)
       const utcMs = Date.UTC(p.year, p.month - 1, p.day, 13, 45, 0) - TW_OFFSET_SEC * 1000;
       return Math.floor(utcMs / 1000);
     }
@@ -111,7 +110,7 @@
     );
   }
 
-  // ==================== 波浪定位與 Step 1->2->3 引擎 (JS 同步移植版) ====================
+  // ==================== 波浪定位 (1-5 / 四大 ABC 含奔跑型) 與 Step 1->2->3 引擎 ====================
 
   function computeAtrSeries(bars, period = 14) {
     const n = bars.length;
@@ -120,9 +119,8 @@
     for (let i = 0; i < n; i++) {
       const h = Number(bars[i].high);
       const l = Number(bars[i].low);
-      if (i === 0) {
-        trs[i] = h - l;
-      } else {
+      if (i === 0) trs[i] = h - l;
+      else {
         const pc = Number(bars[i - 1].close);
         trs[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
       }
@@ -137,8 +135,7 @@
       } else {
         val = (atrs[i - 1] * (period - 1) + trs[i]) / period;
       }
-      const floor = Math.max(10, Number(bars[i].close) * 0.0004);
-      atrs[i] = Math.max(val, floor);
+      atrs[i] = Math.max(val, Math.max(10, Number(bars[i].close) * 0.0004));
     }
     return atrs;
   }
@@ -150,10 +147,8 @@
     const atrs = computeAtrSeries(bars, 14);
     const pivots = [];
     let dir = 0;
-    let chIdx = 0;
-    let ch = Number(bars[0].high);
-    let clIdx = 0;
-    let cl = Number(bars[0].low);
+    let chIdx = 0, ch = Number(bars[0].high);
+    let clIdx = 0, cl = Number(bars[0].low);
 
     for (let i = 1; i < n; i++) {
       const h = Number(bars[i].high);
@@ -171,16 +166,14 @@
           dir = -1; cl = l; clIdx = i;
         }
       } else if (dir === 1) {
-        if (h >= ch) {
-          ch = h; chIdx = i;
-        } else if (ch - l >= thresh && i > chIdx) {
+        if (h >= ch) { ch = h; chIdx = i; }
+        else if (ch - l >= thresh && i > chIdx) {
           pivots.push({ idx: chIdx, time: bars[chIdx].time, value: ch, kind: 'H', confirmed: true, atr: atrs[chIdx] });
           dir = -1; cl = l; clIdx = i;
         }
       } else {
-        if (l <= cl) {
-          cl = l; clIdx = i;
-        } else if (h - cl >= thresh && i > clIdx) {
+        if (l <= cl) { cl = l; clIdx = i; }
+        else if (h - cl >= thresh && i > clIdx) {
           pivots.push({ idx: clIdx, time: bars[clIdx].time, value: cl, kind: 'L', confirmed: true, atr: atrs[clIdx] });
           dir = 1; ch = h; chIdx = i;
         }
@@ -234,9 +227,148 @@
     return { ok: true, dir: 'DOWN', score: 100 + (v[4] <= v[1] ? 20 : 5) + (w3 >= w1 ? 15 : 5) };
   }
 
+  function matchAbc5Pivots(sub5) {
+    if (sub5.length !== 5) return null;
+    const [pPrev, p0, pa, pb, pc] = sub5;
+    const vp = pPrev.value, v0 = p0.value, va = pa.value, vb = pb.value, vc = pc.value;
+
+    // 多頭趨勢中之回檔 ABC
+    if (pPrev.kind === 'L' && p0.kind === 'H') {
+      const priorRise = v0 - vp, lenA = v0 - va, lenB = vb - va, lenC = vb - vc;
+      if (priorRise <= 0 || lenA <= 0 || lenB <= 0 || lenC <= 0) return null;
+      if (va <= vp || vc <= vp || priorRise < 1.1 * lenA) return null;
+      const bA = lenB / lenA, cA = lenC / lenA, cB = lenC / lenB;
+
+      if (bA >= 1.005 && bA <= 1.95 && vc > va && cB >= 0.30 && vc <= v0 + 0.25 * lenA) {
+        return {
+          abc_type: 'RUNNING',
+          score: 96,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)過高', [pc.idx]: '(C)奔跑' },
+          label_styles: { [pa.idx]: 'running', [pb.idx]: 'running', [pc.idx]: 'running' },
+          wave_dir: 'UP',
+          wave_name: '🔥 多方奔跑型ABC (C)浪尾(強勢擬多)',
+          setup_zone: 'WAVEC_RUNNING_END',
+          target_dir: 'LONG',
+          anchor_pivot: pc,
+          invalidation_price: va,
+        };
+      }
+      if (bA >= 1.005 && bA <= 1.75 && vc <= va && cA >= 0.85 && cA <= 2.25) {
+        return {
+          abc_type: 'EXPANDED',
+          score: 91,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)穿頭', [pc.idx]: '(C)擴張' },
+          label_styles: {},
+          wave_dir: 'UP',
+          wave_name: '擴張型ABC (C)浪尾(破底擬翻多)',
+          setup_zone: 'WAVEC_END',
+          target_dir: 'LONG',
+          anchor_pivot: pc,
+          invalidation_price: vc,
+        };
+      }
+      if (bA >= 0.85 && bA < 1.005 && cA >= 0.70 && cA <= 1.35) {
+        return {
+          abc_type: 'FLAT',
+          score: 89.5,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)', [pc.idx]: '(C)平台' },
+          label_styles: {},
+          wave_dir: 'UP',
+          wave_name: '平台型ABC (C)浪尾(支撐擬多)',
+          setup_zone: 'WAVEC_END',
+          target_dir: 'LONG',
+          anchor_pivot: pc,
+          invalidation_price: Math.min(va, vc),
+        };
+      }
+      if (bA >= 0.25 && bA < 0.85 && vc <= va + 0.05 * lenA && cA >= 0.60 && cA <= 2.10) {
+        return {
+          abc_type: 'ZIGZAG',
+          score: 89,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)', [pc.idx]: '(C)' },
+          label_styles: {},
+          wave_dir: 'UP',
+          wave_name: '鋸齒型ABC (C)浪尾(修正滿足擬多)',
+          setup_zone: 'WAVEC_END',
+          target_dir: 'LONG',
+          anchor_pivot: pc,
+          invalidation_price: vc,
+        };
+      }
+    }
+
+    // 空頭趨勢中之反彈 ABC
+    if (pPrev.kind === 'H' && p0.kind === 'L') {
+      const priorDrop = vp - v0, lenA = va - v0, lenB = va - vb, lenC = vc - vb;
+      if (priorDrop <= 0 || lenA <= 0 || lenB <= 0 || lenC <= 0) return null;
+      if (va >= vp || vc >= vp || priorDrop < 1.1 * lenA) return null;
+      const bA = lenB / lenA, cA = lenC / lenA, cB = lenC / lenB;
+
+      if (bA >= 1.005 && bA <= 1.95 && vc < va && cB >= 0.30 && vc >= v0 - 0.25 * lenA) {
+        return {
+          abc_type: 'RUNNING',
+          score: 96,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)破低', [pc.idx]: '(C)奔跑' },
+          label_styles: { [pa.idx]: 'running', [pb.idx]: 'running', [pc.idx]: 'running' },
+          wave_dir: 'DOWN',
+          wave_name: '🔥 空方奔跑型ABC (C)浪尾(強勢擬空)',
+          setup_zone: 'WAVEC_RUNNING_END',
+          target_dir: 'SHORT',
+          anchor_pivot: pc,
+          invalidation_price: va,
+        };
+      }
+      if (bA >= 1.005 && bA <= 1.75 && vc >= va && cA >= 0.85 && cA <= 2.25) {
+        return {
+          abc_type: 'EXPANDED',
+          score: 91,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)破底', [pc.idx]: '(C)擴張' },
+          label_styles: {},
+          wave_dir: 'DOWN',
+          wave_name: '擴張型ABC (C)浪尾(穿頭擬翻空)',
+          setup_zone: 'WAVEC_END',
+          target_dir: 'SHORT',
+          anchor_pivot: pc,
+          invalidation_price: vc,
+        };
+      }
+      if (bA >= 0.85 && bA < 1.005 && cA >= 0.70 && cA <= 1.35) {
+        return {
+          abc_type: 'FLAT',
+          score: 89.5,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)', [pc.idx]: '(C)平台' },
+          label_styles: {},
+          wave_dir: 'DOWN',
+          wave_name: '平台型ABC (C)浪尾(遇壓擬空)',
+          setup_zone: 'WAVEC_END',
+          target_dir: 'SHORT',
+          anchor_pivot: pc,
+          invalidation_price: Math.max(va, vc),
+        };
+      }
+      if (bA >= 0.25 && bA < 0.85 && vc >= va - 0.05 * lenA && cA >= 0.60 && cA <= 2.10) {
+        return {
+          abc_type: 'ZIGZAG',
+          score: 89,
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)', [pc.idx]: '(C)' },
+          label_styles: {},
+          wave_dir: 'DOWN',
+          wave_name: '鋸齒型ABC (C)浪尾(反彈滿足擬空)',
+          setup_zone: 'WAVEC_END',
+          target_dir: 'SHORT',
+          anchor_pivot: pc,
+          invalidation_price: vc,
+        };
+      }
+    }
+    return null;
+  }
+
   function classifyWaveStructure(pivots, livePrice) {
     const empty = {
       labels: {},
+      label_styles: {},
+      abc_type: null,
       wave_dir: 'NEUTRAL',
       wave_name: '盤整結構建立中',
       setup_zone: null,
@@ -268,70 +400,58 @@
 
       if (post === 0 && imp.score > bestScore) {
         bestScore = imp.score;
-        best = {
-          labels,
-          wave_dir: imp.dir,
-          wave_name: `${imp.dir === 'UP' ? '多方' : '空方'} (5)浪末段`,
-          setup_zone: null,
-          target_dir: null,
-          anchor_pivot: sub[5],
-        };
+        best = { ...empty, labels, wave_dir: imp.dir, wave_name: `${imp.dir === 'UP' ? '多方' : '空方'} (5)浪末段`, anchor_pivot: sub[5] };
       } else if (post === 1 && imp.score + 10 > bestScore) {
         labels[sub[6].idx] = '(A)';
         bestScore = imp.score + 10;
         best = {
+          ...empty,
           labels,
           wave_dir: imp.dir === 'UP' ? 'DOWN' : 'UP',
-          wave_name: `${imp.dir === 'UP' ? '空方修正' : '多方反彈'} (A)浪推進中`,
-          setup_zone: null,
-          target_dir: null,
+          wave_name: `${imp.dir === 'UP' ? '拉回修正' : '反彈修正'} (A)浪推進中`,
           anchor_pivot: sub[6],
         };
       } else if (post === 2) {
         const pa = sub[6].value, pb = sub[7].value, lenA = Math.abs(p5 - pa);
         if (lenA <= 0) continue;
-        const validB = imp.dir === 'UP' ? pb <= p5 + 0.04 * lenA : pb >= p5 - 0.04 * lenA;
-        if (!validB) continue;
-        const retB = Math.abs(pb - pa) / lenA;
+        const bA = Math.abs(pb - pa) / lenA;
+        if (bA > 1.85) continue;
+        const bOvershoot = imp.dir === 'UP' ? pb > p5 : pb < p5;
         labels[sub[6].idx] = '(A)';
-        labels[sub[7].idx] = '(B)';
-        const inZone = retB >= 0.28 && retB <= 0.98 && (imp.dir === 'UP' ? livePrice <= p5 : livePrice >= p5);
+        labels[sub[7].idx] = bOvershoot ? (imp.dir === 'UP' ? '(B)過高' : '(B)破低') : '(B)';
+        const inZone = bA >= 0.28 && bA <= 1.02 && (imp.dir === 'UP' ? livePrice <= p5 : livePrice >= p5);
         const tDir = imp.dir === 'UP' ? 'SHORT' : 'LONG';
+        const wName = bOvershoot
+          ? `強勢${imp.dir === 'UP' ? '過高' : '破低'} (B)浪(留意奔跑型C浪)`
+          : inZone
+          ? `${imp.dir === 'UP' ? '拉回' : '反彈'} (B)浪尾(擬接C浪)`
+          : '(B)浪整理中';
         if (imp.score + 20 > bestScore) {
           bestScore = imp.score + 20;
           best = {
+            ...empty,
             labels,
             wave_dir: imp.dir === 'UP' ? 'DOWN' : 'UP',
-            wave_name: inZone ? `${tDir === 'SHORT' ? '空方' : '多方'}修正 (B)浪尾` : '(B)浪整理中',
+            wave_name: wName,
             setup_zone: inZone ? 'WAVEB_END' : null,
             target_dir: inZone ? tDir : null,
             anchor_pivot: sub[7],
           };
         }
       } else if (post === 3) {
-        const pa = sub[6].value, pb = sub[7].value, pc = sub[8].value, lenA = Math.abs(p5 - pa);
-        if (lenA <= 0) continue;
-        const validB = imp.dir === 'UP' ? pb <= p5 + 0.04 * lenA : pb >= p5 - 0.04 * lenA;
-        const validC = imp.dir === 'UP' ? pc < pb : pc > pb;
-        if (!(validB && validC)) continue;
-        const cRatio = Math.abs(pb - pc) / lenA;
-        labels[sub[6].idx] = '(A)';
-        labels[sub[7].idx] = '(B)';
-        labels[sub[8].idx] = '(C)';
-        const brokeA = imp.dir === 'UP' ? pc <= pa : pc >= pa;
-        const inZone = (brokeA || cRatio >= 0.618) && cRatio <= 2.2;
-        const tDir = imp.dir === 'UP' ? 'LONG' : 'SHORT';
-        if (imp.score + 25 > bestScore) {
-          bestScore = imp.score + 25;
-          best = {
-            labels,
-            wave_dir: imp.dir,
-            wave_name: inZone ? `ABC修正 (C)浪尾(擬翻${tDir === 'LONG' ? '多' : '空'})` : 'ABC修正 (C)浪推進中',
-            setup_zone: inZone ? 'WAVEC_END' : null,
-            target_dir: inZone ? tDir : null,
-            anchor_pivot: sub[8],
-          };
+        const abc = matchAbc5Pivots(sub.slice(4, 9));
+        if (abc && imp.score + 30 > bestScore) {
+          bestScore = imp.score + 30;
+          best = { ...empty, ...abc, labels: { ...labels, ...abc.labels } };
         }
+      }
+    }
+
+    if (m >= 5) {
+      const abc5 = matchAbc5Pivots(pivots.slice(m - 5));
+      if (abc5 && abc5.score > bestScore) {
+        bestScore = abc5.score;
+        best = { ...empty, ...abc5 };
       }
     }
 
@@ -341,72 +461,108 @@
       if (s[0].kind === 'L' && v[1] > v[0] && v[2] > v[0] && v[3] > v[1] && v[4] > v[2] && v[4] >= v[1] - 0.08 * (v[1] - v[0])) {
         bestScore = 92;
         best = {
+          ...empty,
           labels: { [s[1].idx]: '(1)', [s[2].idx]: '(2)', [s[3].idx]: '(3)', [s[4].idx]: '(4)' },
           wave_dir: 'UP',
           wave_name: '多方 (4)浪整理中',
-          setup_zone: null,
-          target_dir: null,
           anchor_pivot: s[4],
         };
       } else if (s[0].kind === 'H' && v[1] < v[0] && v[2] < v[0] && v[3] < v[1] && v[4] < v[2] && v[4] <= v[1] + 0.08 * (v[0] - v[1])) {
         bestScore = 92;
         best = {
+          ...empty,
           labels: { [s[1].idx]: '(1)', [s[2].idx]: '(2)', [s[3].idx]: '(3)', [s[4].idx]: '(4)' },
           wave_dir: 'DOWN',
           wave_name: '空方 (4)浪整理中',
-          setup_zone: null,
-          target_dir: null,
           anchor_pivot: s[4],
         };
       }
     }
 
-    if (m >= 4 && 88 > bestScore) {
-      const s = pivots.slice(m - 4);
-      const v = s.map((p) => p.value);
-      const prior = pivots.slice(Math.max(0, m - 9), m - 3).map((p) => p.value);
-      if (s[0].kind === 'L' && v[1] > v[0] && v[2] > v[0] && v[3] > v[1]) {
-        const r = (v[3] - v[2]) / (v[1] - v[0]);
-        const isAbc = prior.length && Math.max(...prior) > v[3] && r >= 0.6 && r <= 1.65 && v[0] <= Math.min(...prior);
-        bestScore = isAbc ? 88 : 86;
-        best = isAbc
-          ? {
-              labels: { [s[1].idx]: '(A)', [s[2].idx]: '(B)', [s[3].idx]: '(C)' },
-              wave_dir: 'DOWN',
-              wave_name: '反彈ABC (C)浪尾(擬翻空)',
-              setup_zone: 'WAVEC_END',
-              target_dir: 'SHORT',
-              anchor_pivot: s[3],
-            }
-          : {
-              labels: { [s[1].idx]: '(1)', [s[2].idx]: '(2)', [s[3].idx]: '(3)' },
+    if (m >= 4) {
+      const sub4 = pivots.slice(m - 4);
+      const [vp, v0, v1, v2] = sub4.map((p) => p.value);
+
+      if (sub4[0].kind === 'H' && v0 < vp && v1 > v0) {
+        const priorDrop = vp - v0, lenA = v1 - v0;
+        if (priorDrop >= 1.45 * lenA) {
+          const bA = lenA > 0 ? Math.abs(v1 - v2) / lenA : 0;
+          if (v0 <= v2 && v2 < v1 && bA >= 0.25 && bA <= 1.0 && livePrice >= v0 && 90.5 > bestScore) {
+            bestScore = 90.5;
+            best = {
+              ...empty,
+              abc_type: 'AB_DEVELOPING',
+              labels: { [sub4[2].idx]: '(A)', [sub4[3].idx]: '(B)' },
               wave_dir: 'UP',
-              wave_name: '多方 (3)浪主升推進中',
-              setup_zone: null,
-              target_dir: null,
-              anchor_pivot: s[3],
-            };
-      } else if (s[0].kind === 'H' && v[1] < v[0] && v[2] < v[0] && v[3] < v[1]) {
-        const r = (v[2] - v[3]) / (v[0] - v[1]);
-        const isAbc = prior.length && Math.min(...prior) < v[3] && r >= 0.6 && r <= 1.65 && v[0] >= Math.max(...prior);
-        bestScore = isAbc ? 88 : 86;
-        best = isAbc
-          ? {
-              labels: { [s[1].idx]: '(A)', [s[2].idx]: '(B)', [s[3].idx]: '(C)' },
-              wave_dir: 'UP',
-              wave_name: '拉回ABC (C)浪尾(擬翻多)',
-              setup_zone: 'WAVEC_END',
+              wave_name: '反彈ABC (B)浪尾(擬接C浪)',
+              setup_zone: 'WAVEB_END',
               target_dir: 'LONG',
-              anchor_pivot: s[3],
-            }
-          : {
-              labels: { [s[1].idx]: '(1)', [s[2].idx]: '(2)', [s[3].idx]: '(3)' },
-              wave_dir: 'DOWN',
-              wave_name: '空方 (3)浪主跌推進中',
-              setup_zone: null,
-              target_dir: null,
-              anchor_pivot: s[3],
+              anchor_pivot: sub4[3],
             };
+          } else if (v2 < v0 && bA > 1.0 && bA <= 1.75 && 88.5 > bestScore) {
+            bestScore = 88.5;
+            best = {
+              ...empty,
+              abc_type: 'RUNNING_B',
+              labels: { [sub4[2].idx]: '(A)', [sub4[3].idx]: '(B)破低' },
+              label_styles: { [sub4[2].idx]: 'running', [sub4[3].idx]: 'running' },
+              wave_dir: 'DOWN',
+              wave_name: '空方強勢 (B)浪破低(留意奔跑型C浪反彈)',
+              anchor_pivot: sub4[3],
+            };
+          }
+        }
+      } else if (sub4[0].kind === 'L' && v0 > vp && v1 < v0) {
+        const priorRise = v0 - vp, lenA = v0 - v1;
+        if (priorRise >= 1.45 * lenA) {
+          const bA = lenA > 0 ? Math.abs(v2 - v1) / lenA : 0;
+          if (v1 < v2 && v2 <= v0 && bA >= 0.25 && bA <= 1.0 && livePrice <= v0 && 90.5 > bestScore) {
+            bestScore = 90.5;
+            best = {
+              ...empty,
+              abc_type: 'AB_DEVELOPING',
+              labels: { [sub4[2].idx]: '(A)', [sub4[3].idx]: '(B)' },
+              wave_dir: 'DOWN',
+              wave_name: '拉回ABC (B)浪尾(擬接C浪)',
+              setup_zone: 'WAVEB_END',
+              target_dir: 'SHORT',
+              anchor_pivot: sub4[3],
+            };
+          } else if (v2 > v0 && bA > 1.0 && bA <= 1.75 && 88.5 > bestScore) {
+            bestScore = 88.5;
+            best = {
+              ...empty,
+              abc_type: 'RUNNING_B',
+              labels: { [sub4[2].idx]: '(A)', [sub4[3].idx]: '(B)過高' },
+              label_styles: { [sub4[2].idx]: 'running', [sub4[3].idx]: 'running' },
+              wave_dir: 'UP',
+              wave_name: '多方強勢 (B)浪過高(留意奔跑型C浪回測)',
+              anchor_pivot: sub4[3],
+            };
+          }
+        }
+      }
+
+      if (86 > bestScore) {
+        if (sub4[0].kind === 'L' && v0 > vp && v1 > vp && v2 > v0) {
+          bestScore = 86;
+          best = {
+            ...empty,
+            labels: { [sub4[1].idx]: '(1)', [sub4[2].idx]: '(2)', [sub4[3].idx]: '(3)' },
+            wave_dir: 'UP',
+            wave_name: '多方 (3)浪主升推進中',
+            anchor_pivot: sub4[3],
+          };
+        } else if (sub4[0].kind === 'H' && v0 < vp && v1 < vp && v2 < v0) {
+          bestScore = 86;
+          best = {
+            ...empty,
+            labels: { [sub4[1].idx]: '(1)', [sub4[2].idx]: '(2)', [sub4[3].idx]: '(3)' },
+            wave_dir: 'DOWN',
+            wave_name: '空方 (3)浪主跌推進中',
+            anchor_pivot: sub4[3],
+          };
+        }
       }
     }
 
@@ -414,10 +570,10 @@
       const s = pivots.slice(m - 3);
       const v = s.map((p) => p.value);
       if (s[0].kind === 'L' && v[1] > v[0] && v[0] < v[2] && v[2] < v[1]) {
-        const w1 = v[1] - v[0];
-        const ret = (v[1] - v[2]) / w1;
-        if (ret >= 0.28 && ret <= 0.88 && livePrice > v[0] && livePrice < v[1] + 0.1 * w1 && bestScore < 95) {
+        const w1 = v[1] - v[0], ret = (v[1] - v[2]) / w1;
+        if (ret >= 0.28 && ret <= 0.88 && livePrice > v[0] && livePrice < v[1] + 0.1 * w1 && bestScore < 90) {
           best = {
+            ...empty,
             labels: { [s[1].idx]: '(1)', [s[2].idx]: '(2)' },
             wave_dir: 'UP',
             wave_name: '多方 (2)浪尾(擬接3浪)',
@@ -427,10 +583,10 @@
           };
         }
       } else if (s[0].kind === 'H' && v[1] < v[0] && v[1] < v[2] && v[2] < v[0]) {
-        const w1 = v[0] - v[1];
-        const ret = (v[2] - v[1]) / w1;
-        if (ret >= 0.28 && ret <= 0.88 && livePrice < v[0] && livePrice > v[1] - 0.1 * w1 && bestScore < 95) {
+        const w1 = v[0] - v[1], ret = (v[2] - v[1]) / w1;
+        if (ret >= 0.28 && ret <= 0.88 && livePrice < v[0] && livePrice > v[1] - 0.1 * w1 && bestScore < 90) {
           best = {
+            ...empty,
             labels: { [s[1].idx]: '(1)', [s[2].idx]: '(2)' },
             wave_dir: 'DOWN',
             wave_name: '空方 (2)浪尾(擬接3浪)',
@@ -447,6 +603,29 @@
       return { ...empty, wave_dir: up ? 'UP' : 'DOWN', wave_name: up ? '多方波段推進中' : '空方波段推進中' };
     }
     return best;
+  }
+
+  function augmentHistoricalAbcLabels(recentPivots, activeLabels, activeStyles) {
+    const labels = { ...activeLabels };
+    const styles = { ...activeStyles };
+    const keys = Object.keys(labels).map(Number);
+    let minActiveIdx = keys.length ? Math.min(...keys) : 1e9;
+    let added = 0;
+
+    for (let k = recentPivots.length - 5; k >= 0 && added < 1; k--) {
+      const win = recentPivots.slice(k, k + 5);
+      if (win[4].idx < minActiveIdx && win.slice(2).every((p) => !(p.idx in labels))) {
+        const matched = matchAbc5Pivots(win);
+        if (matched) {
+          Object.assign(labels, matched.labels);
+          Object.assign(styles, matched.label_styles || {});
+          minActiveIdx = win[2].idx;
+          added++;
+          k -= 2;
+        }
+      }
+    }
+    return { labels, styles };
   }
 
   function find5mSmall123(bars5m, pivs5m, targetDir, anchorTime, livePrice) {
@@ -506,7 +685,7 @@
 
   function buildOverlays(pivots, info) {
     if (!pivots.length) return { confirmed_line: [], developing_line: [], markers: [] };
-    const recent = pivots.slice(-15);
+    const recent = pivots.slice(-16);
     const confirmed_line = recent.filter((p) => p.confirmed).map((p) => ({ time: p.time, value: p.value }));
     const developing_line =
       recent.length >= 2 && !recent.at(-1).confirmed
@@ -515,15 +694,19 @@
             { time: recent.at(-1).time, value: recent.at(-1).value },
           ]
         : [];
+    const { labels, styles } = augmentHistoricalAbcLabels(recent, info.labels || {}, info.label_styles || {});
     const markers = [];
     for (const p of recent) {
-      const lbl = info.labels[p.idx];
+      const lbl = labels[p.idx];
       if (!lbl) continue;
-      const isCorr = lbl === '(A)' || lbl === '(B)' || lbl === '(C)';
+      const st = styles[p.idx] || '';
+      let color = '#c084fc';
+      if (st === 'running' || lbl.includes('奔跑')) color = '#22d3ee';
+      else if (lbl.startsWith('(A)') || lbl.startsWith('(B)') || lbl.startsWith('(C)')) color = '#f59e0b';
       markers.push({
         time: p.time,
         position: p.kind === 'H' ? 'aboveBar' : 'belowBar',
-        color: isCorr ? '#f59e0b' : '#c084fc',
+        color,
         shape: 'circle',
         text: lbl,
       });
@@ -547,7 +730,7 @@
 
     const dayBias = i1d.wave_dir === 'UP' ? '日K偏多' : i1d.wave_dir === 'DOWN' ? '日K偏空' : '日K整理';
     let step = 0, trigger = null, stop = null;
-    let detail = '60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾），觀望等待';
+    let detail = '60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾・奔跑型），觀望等待';
     const dir = i60m.target_dir;
 
     if (i60m.setup_zone && (dir === 'LONG' || dir === 'SHORT')) {
@@ -562,6 +745,7 @@
       day_bias: dayBias,
       day_wave: i1d.wave_name,
       h1_wave: i60m.wave_name,
+      h1_abc_type: i60m.abc_type,
       setup_zone: i60m.setup_zone,
       step,
       direction: dir,
@@ -579,6 +763,7 @@
       out[tf] = {
         ...buildOverlays(pivs, info),
         tf_wave_name: info.wave_name,
+        tf_abc_type: info.abc_type,
         entry_plan,
       };
     }
@@ -597,9 +782,7 @@
         cloudState.candles['60m'] = seed.candles['60m'] || [];
         cloudState.candles['1d'] = seed.candles['1d'] || [];
       }
-    } catch (_) {
-      // 若無 seed 檔則完全依賴線上即時端點
-    }
+    } catch (_) {}
   }
 
   async function syncDailyFromCnyes() {
@@ -635,11 +818,9 @@
     const t = d.t || [];
     const q = d.quote || {};
 
-    // 1. 解析當日全盤 5分K (cnyes 時間戳為起始時間，+300 秒對齊結束時間) 並即時合成當日 60分K
     const incoming5m = [];
     const bucket60m = new Map();
 
-    // cnyes 回傳陣列為由新到舊，反轉為時間由舊到新處理
     for (let i = t.length - 1; i >= 0; i--) {
       if (d.c[i] == null) continue;
       const startTs = Number(t[i]);
@@ -671,7 +852,6 @@
       cloudState.candles['60m'] = mergeBarsByTime(cloudState.candles['60m'], [...bucket60m.values()]);
     }
 
-    // 2. 套用最新即時報價至頂部報價列與最右側當根 K 棒
     const livePrice = Number(q['6'] || (incoming5m.length ? incoming5m.at(-1).close : 0));
     const refPrice = Number(q['21'] || livePrice);
     const change = Number(q['11'] != null ? q['11'] : (livePrice - refPrice).toFixed(2));

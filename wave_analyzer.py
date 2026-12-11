@@ -1,5 +1,5 @@
 """
-台指近全 第二階段核心引擎：ATR 動態波浪定位 (1-5 / A-B-C) 與三步驟進場順序 (Step 1 -> 2 -> 3)
+台指近全 第二階段核心引擎：ATR 動態波浪定位 (1-5 推動浪 / 四大 A-B-C 修正浪含奔跑型) 與三步驟進場順序
 純 Python 實作，零額外第三方套件相依。
 """
 
@@ -160,7 +160,6 @@ def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
                     "atr": atrs[cand_h_idx],
                 }
             )
-            # 若自發展中高點已明顯拉回 (>= 0.85 * ATR)，補上尾端進行中回檔點以即時反映 2浪/B浪末端
             tail_low_idx = cand_h_idx
             tail_low = cand_h
             for j in range(cand_h_idx + 1, n):
@@ -214,37 +213,25 @@ def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
 
 
 def _check_impulse_5(pts: list[dict[str, Any]]) -> tuple[bool, str, float]:
-    """
-    檢查 6 個轉折點 [P0, P1, P2, P3, P4, P5] 是否符合 5 浪推動鐵律。
-    回傳 (是否成立, "UP"|"DOWN", 結構分數)
-    """
+    """檢查 6 個轉折點 [P0..P5] 是否符合 5 浪推動鐵律。"""
     if len(pts) != 6:
         return False, "", 0.0
 
     v = [p["value"] for p in pts]
-    if pts[0]["kind"] == "L":  # 多方推動 1-2-3-4-5
-        w1 = v[1] - v[0]
-        w3 = v[3] - v[2]
-        w5 = v[5] - v[4]
+    if pts[0]["kind"] == "L":
+        w1, w3, w5 = v[1] - v[0], v[3] - v[2], v[5] - v[4]
         if w1 <= 0 or w3 <= 0 or w5 <= 0:
             return False, "", 0.0
-        # 鐵律 1: 2浪不破1浪底; 3浪過1浪高; 5浪過3浪高(或至少持平衰竭)
         if not (v[2] > v[0] and v[3] > v[1] and v[4] > v[2] and v[5] >= v[3] - 0.1 * w3):
             return False, "", 0.0
-        # 鐵律 2: 3浪不是最短的一浪
         if w3 < w1 and w3 < w5:
             return False, "", 0.0
-        # 鐵律 3: 4浪低點不重疊1浪高點 (期貨允許極微小毛刺 8%)
         if v[4] < v[1] - 0.08 * w1:
             return False, "", 0.0
-        overlap_bonus = 20.0 if v[4] >= v[1] else 5.0
-        w3_bonus = 15.0 if w3 >= w1 else 5.0
-        return True, "UP", 100.0 + overlap_bonus + w3_bonus
+        return True, "UP", 100.0 + (20.0 if v[4] >= v[1] else 5.0) + (15.0 if w3 >= w1 else 5.0)
 
-    if pts[0]["kind"] == "H":  # 空方推動 1-2-3-4-5
-        w1 = v[0] - v[1]
-        w3 = v[2] - v[3]
-        w5 = v[4] - v[5]
+    if pts[0]["kind"] == "H":
+        w1, w3, w5 = v[0] - v[1], v[2] - v[3], v[4] - v[5]
         if w1 <= 0 or w3 <= 0 or w5 <= 0:
             return False, "", 0.0
         if not (v[2] < v[0] and v[3] < v[1] and v[4] < v[2] and v[5] <= v[3] + 0.1 * w3):
@@ -253,25 +240,209 @@ def _check_impulse_5(pts: list[dict[str, Any]]) -> tuple[bool, str, float]:
             return False, "", 0.0
         if v[4] > v[1] + 0.08 * w1:
             return False, "", 0.0
-        overlap_bonus = 20.0 if v[4] <= v[1] else 5.0
-        w3_bonus = 15.0 if w3 >= w1 else 5.0
-        return True, "DOWN", 100.0 + overlap_bonus + w3_bonus
+        return True, "DOWN", 100.0 + (20.0 if v[4] <= v[1] else 5.0) + (15.0 if w3 >= w1 else 5.0)
 
     return False, "", 0.0
 
 
+def _match_abc_5pivots(sub5: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """
+    給定 5 個連續轉折點 [P_prev, P0(起點), PA, PB, PC]，辨識四大 ABC 修正型態：
+      1. 奔跑型 ABC (Running Flat): B 突破 P0 極值、且 C 不破 PA 極值（極強勢順勢換手！）
+      2. 擴張型 ABC (Expanded Flat): B 突破 P0 極值、且 C 反向跌破/突破 PA 極值（穿頭破底洗盤）
+      3. 平台型 ABC (Regular Flat): B 齊平 P0 極值 (0.85~1.005*A)、C 回測 PA 附近
+      4. 鋸齒型 ABC (Zigzag): B 不過 P0 (<0.85*A)、C 破 PA 或達 0.60~2.1*A
+    """
+    if len(sub5) != 5:
+        return None
+
+    p_prev, p0, pa, pb, pc = sub5
+    vp, v0, va, vb, vc = p_prev["value"], p0["value"], pa["value"], pb["value"], pc["value"]
+
+    # 多頭趨勢中之回檔 ABC (P_prev=L -> P0=H -> PA=L -> PB=H -> PC=L)，完成後順大勢做多
+    if p_prev["kind"] == "L" and p0["kind"] == "H":
+        prior_rise = v0 - vp
+        len_a = v0 - va
+        len_b = vb - va
+        len_c = vb - vc
+        if prior_rise <= 0 or len_a <= 0 or len_b <= 0 or len_c <= 0:
+            return None
+        # A 與 C 皆不可跌破前波起漲低點 vp，確保仍屬多方趨勢內的修正波
+        if va <= vp or vc <= vp or prior_rise < 1.1 * len_a:
+            return None
+
+        b_a = len_b / len_a
+        c_a = len_c / len_a
+        c_b = len_c / len_b
+
+        # 1. 多方奔跑型 ABC: B 突破 P0 創高 + C 拉回不破 A 底 (vc > va) 且進入 P0 附近整理
+        if 1.005 <= b_a <= 1.95 and vc > va and c_b >= 0.30 and vc <= (v0 + 0.25 * len_a):
+            return {
+                "abc_type": "RUNNING",
+                "score": 96.0,
+                "labels": {
+                    pa["idx"]: "(A)",
+                    pb["idx"]: "(B)過高",
+                    pc["idx"]: "(C)奔跑",
+                },
+                "label_styles": {
+                    pa["idx"]: "running",
+                    pb["idx"]: "running",
+                    pc["idx"]: "running",
+                },
+                "wave_dir": "UP",
+                "wave_name": "🔥 多方奔跑型ABC (C)浪尾(強勢擬多)",
+                "setup_zone": "WAVEC_RUNNING_END",
+                "target_dir": "LONG",
+                "anchor_pivot": pc,
+                "invalidation_price": va,
+            }
+
+        # 2. 多方擴張型 ABC: B 穿頭過 P0 + C 破 A 底洗盤 (但不破前波起點 vp)
+        if 1.005 <= b_a <= 1.75 and vc <= va and 0.85 <= c_a <= 2.25:
+            return {
+                "abc_type": "EXPANDED",
+                "score": 91.0,
+                "labels": {pa["idx"]: "(A)", pb["idx"]: "(B)穿頭", pc["idx"]: "(C)擴張"},
+                "label_styles": {},
+                "wave_dir": "UP",
+                "wave_name": "擴張型ABC (C)浪尾(破底擬翻多)",
+                "setup_zone": "WAVEC_END",
+                "target_dir": "LONG",
+                "anchor_pivot": pc,
+                "invalidation_price": vc,
+            }
+
+        # 3. 多方平台型 ABC: B 接近前高 P0 + C 回測 A 低點附近
+        if 0.85 <= b_a < 1.005 and 0.70 <= c_a <= 1.35:
+            return {
+                "abc_type": "FLAT",
+                "score": 89.5,
+                "labels": {pa["idx"]: "(A)", pb["idx"]: "(B)", pc["idx"]: "(C)平台"},
+                "label_styles": {},
+                "wave_dir": "UP",
+                "wave_name": "平台型ABC (C)浪尾(支撐擬多)",
+                "setup_zone": "WAVEC_END",
+                "target_dir": "LONG",
+                "anchor_pivot": pc,
+                "invalidation_price": min(va, vc),
+            }
+
+        # 4. 多方鋸齒型 ABC: B 不過高 + C 破 A 低或達 0.60~2.1*A
+        if 0.25 <= b_a < 0.85 and vc <= (va + 0.05 * len_a) and 0.60 <= c_a <= 2.10:
+            return {
+                "abc_type": "ZIGZAG",
+                "score": 89.0,
+                "labels": {pa["idx"]: "(A)", pb["idx"]: "(B)", pc["idx"]: "(C)"},
+                "label_styles": {},
+                "wave_dir": "UP",
+                "wave_name": "鋸齒型ABC (C)浪尾(修正滿足擬多)",
+                "setup_zone": "WAVEC_END",
+                "target_dir": "LONG",
+                "anchor_pivot": pc,
+                "invalidation_price": vc,
+            }
+
+    # 空頭趨勢中之反彈 ABC (P_prev=H -> P0=L -> PA=H -> PB=L -> PC=H)，完成後順大勢做空
+    if p_prev["kind"] == "H" and p0["kind"] == "L":
+        prior_drop = vp - v0
+        len_a = va - v0
+        len_b = va - vb
+        len_c = vc - vb
+        if prior_drop <= 0 or len_a <= 0 or len_b <= 0 or len_c <= 0:
+            return None
+        if va >= vp or vc >= vp or prior_drop < 1.1 * len_a:
+            return None
+
+        b_a = len_b / len_a
+        c_a = len_c / len_a
+        c_b = len_c / len_b
+
+        # 1. 空方奔跑型 ABC: B 直接跌破 P0 創新低 + C 反彈不過 A 高 (vc < va)
+        if 1.005 <= b_a <= 1.95 and vc < va and c_b >= 0.30 and vc >= (v0 - 0.25 * len_a):
+            return {
+                "abc_type": "RUNNING",
+                "score": 96.0,
+                "labels": {
+                    pa["idx"]: "(A)",
+                    pb["idx"]: "(B)破低",
+                    pc["idx"]: "(C)奔跑",
+                },
+                "label_styles": {
+                    pa["idx"]: "running",
+                    pb["idx"]: "running",
+                    pc["idx"]: "running",
+                },
+                "wave_dir": "DOWN",
+                "wave_name": "🔥 空方奔跑型ABC (C)浪尾(強勢擬空)",
+                "setup_zone": "WAVEC_RUNNING_END",
+                "target_dir": "SHORT",
+                "anchor_pivot": pc,
+                "invalidation_price": va,
+            }
+
+        # 2. 空方擴張型 ABC
+        if 1.005 <= b_a <= 1.75 and vc >= va and 0.85 <= c_a <= 2.25:
+            return {
+                "abc_type": "EXPANDED",
+                "score": 91.0,
+                "labels": {pa["idx"]: "(A)", pb["idx"]: "(B)破底", pc["idx"]: "(C)擴張"},
+                "label_styles": {},
+                "wave_dir": "DOWN",
+                "wave_name": "擴張型ABC (C)浪尾(穿頭擬翻空)",
+                "setup_zone": "WAVEC_END",
+                "target_dir": "SHORT",
+                "anchor_pivot": pc,
+                "invalidation_price": vc,
+            }
+
+        # 3. 空方平台型 ABC
+        if 0.85 <= b_a < 1.005 and 0.70 <= c_a <= 1.35:
+            return {
+                "abc_type": "FLAT",
+                "score": 89.5,
+                "labels": {pa["idx"]: "(A)", pb["idx"]: "(B)", pc["idx"]: "(C)平台"},
+                "label_styles": {},
+                "wave_dir": "DOWN",
+                "wave_name": "平台型ABC (C)浪尾(遇壓擬空)",
+                "setup_zone": "WAVEC_END",
+                "target_dir": "SHORT",
+                "anchor_pivot": pc,
+                "invalidation_price": max(va, vc),
+            }
+
+        # 4. 空方鋸齒型 ABC
+        if 0.25 <= b_a < 0.85 and vc >= (va - 0.05 * len_a) and 0.60 <= c_a <= 2.10:
+            return {
+                "abc_type": "ZIGZAG",
+                "score": 89.0,
+                "labels": {pa["idx"]: "(A)", pb["idx"]: "(B)", pc["idx"]: "(C)"},
+                "label_styles": {},
+                "wave_dir": "DOWN",
+                "wave_name": "鋸齒型ABC (C)浪尾(反彈滿足擬空)",
+                "setup_zone": "WAVEC_END",
+                "target_dir": "SHORT",
+                "anchor_pivot": pc,
+                "invalidation_price": vc,
+            }
+
+    return None
+
+
 def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> dict[str, Any]:
     """
-    對轉折點序列進行客觀波浪定位，標出最近一組活躍波浪 (1)-(5) 與 (A)-(B)-(C)，
-    並判定目前是否處於三大黃金轉折準備區（2浪尾、B浪尾、C浪尾）。
+    對轉折點序列進行客觀波浪定位，標出活躍波浪 (1)-(5) 與四大 (A)-(B)-(C)（含奔跑型），
+    並判定目前是否處於黃金轉折準備區（2浪尾、B浪尾、C浪尾／奔跑型C浪尾）。
     """
     empty_res: dict[str, Any] = {
-        "labels": {},  # pivot idx -> label string
-        "wave_dir": "NEUTRAL",  # 當前波段主方向 UP / DOWN
+        "labels": {},
+        "label_styles": {},
+        "abc_type": None,
+        "wave_dir": "NEUTRAL",
         "wave_name": "盤整結構建立中",
-        "setup_zone": None,  # "WAVE2_END" | "WAVEB_END" | "WAVEC_END" | None
-        "target_dir": None,  # 擬進場方向 "LONG" | "SHORT" | None
-        "anchor_pivot": None,  # 轉折區極值點 dict
+        "setup_zone": None,
+        "target_dir": None,
+        "anchor_pivot": None,
         "invalidation_price": None,
     }
     m = len(pivots)
@@ -281,7 +452,7 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
     best_match: dict[str, Any] | None = None
     best_score = -1.0
 
-    # 1. 優先檢查「完整 5 浪推動 + 後續 0~3 段 A-B-C 修正」(共需 6 ~ 9 個轉折點)
+    # 1. 檢查「完整 5 浪推動 + 後續 0~3 段 A-B-C 修正（含奔跑型／擴張型）」
     for post_legs in (3, 2, 1, 0):
         need = 6 + post_legs
         if m < need:
@@ -302,12 +473,11 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
 
         if post_legs == 0:
             cand = {
+                **empty_res,
                 "score": base_score,
                 "labels": labels_map,
                 "wave_dir": imp_dir,
                 "wave_name": f"{'多方' if imp_dir == 'UP' else '空方'} (5)浪末段",
-                "setup_zone": None,  # 第5浪末段警戒不追、不摸頂抓A浪
-                "target_dir": None,
                 "anchor_pivot": sub[5],
                 "invalidation_price": sub[4]["value"],
             }
@@ -317,14 +487,13 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
 
         elif post_legs == 1:
             labels_map[sub[6]["idx"]] = "(A)"
-            corr_dir = "空方修正" if imp_dir == "UP" else "多方反彈"
+            corr_dir = "拉回修正" if imp_dir == "UP" else "反彈修正"
             cand = {
+                **empty_res,
                 "score": base_score + 10.0,
                 "labels": labels_map,
                 "wave_dir": "DOWN" if imp_dir == "UP" else "UP",
                 "wave_name": f"{corr_dir} (A)浪推進中",
-                "setup_zone": None,
-                "target_dir": None,
                 "anchor_pivot": sub[6],
                 "invalidation_price": p5,
             }
@@ -333,27 +502,31 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
                 best_match = cand
 
         elif post_legs == 2:
-            pa = sub[6]["value"]
-            pb = sub[7]["value"]
+            pa, pb = sub[6]["value"], sub[7]["value"]
             len_a = abs(p5 - pa)
             if len_a <= 0:
                 continue
-            # B浪不可大幅突破第5浪極值
-            valid_b = (pb <= p5 + 0.04 * len_a) if imp_dir == "UP" else (pb >= p5 - 0.04 * len_a)
-            if not valid_b:
+            b_a = abs(pb - pa) / len_a
+            if b_a > 1.85:
                 continue
-            retrace_b = abs(pb - pa) / len_a
+            b_overshoot = (pb > p5) if imp_dir == "UP" else (pb < p5)
             labels_map[sub[6]["idx"]] = "(A)"
-            labels_map[sub[7]["idx"]] = "(B)"
-            in_b_zone = 0.28 <= retrace_b <= 0.98 and (
+            labels_map[sub[7]["idx"]] = ("(B)過高" if imp_dir == "UP" else "(B)破低") if b_overshoot else "(B)"
+            in_b_zone = 0.28 <= b_a <= 1.02 and (
                 (imp_dir == "UP" and live_price <= p5) or (imp_dir == "DOWN" and live_price >= p5)
             )
             t_dir = "SHORT" if imp_dir == "UP" else "LONG"
+            w_name = (
+                f"強勢{'過高' if imp_dir == 'UP' else '破低'} (B)浪(留意奔跑型C浪)"
+                if b_overshoot
+                else (f"{'拉回' if imp_dir == 'UP' else '反彈'} (B)浪尾(擬接C浪)" if in_b_zone else "(B)浪整理中")
+            )
             cand = {
+                **empty_res,
                 "score": base_score + 20.0,
                 "labels": labels_map,
                 "wave_dir": "DOWN" if imp_dir == "UP" else "UP",
-                "wave_name": f"{'空方' if t_dir == 'SHORT' else '多方'}修正 (B)浪尾" if in_b_zone else "(B)浪整理中",
+                "wave_name": w_name,
                 "setup_zone": "WAVEB_END" if in_b_zone else None,
                 "target_dir": t_dir if in_b_zone else None,
                 "anchor_pivot": sub[7],
@@ -364,164 +537,163 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
                 best_match = cand
 
         elif post_legs == 3:
-            pa = sub[6]["value"]
-            pb = sub[7]["value"]
-            pc = sub[8]["value"]
-            len_a = abs(p5 - pa)
-            if len_a <= 0:
-                continue
-            valid_b = (pb <= p5 + 0.04 * len_a) if imp_dir == "UP" else (pb >= p5 - 0.04 * len_a)
-            valid_c = (pc < pb) if imp_dir == "UP" else (pc > pb)
-            if not (valid_b and valid_c):
-                continue
-            len_c = abs(pb - pc)
-            c_ratio = len_c / len_a
-            labels_map[sub[6]["idx"]] = "(A)"
-            labels_map[sub[7]["idx"]] = "(B)"
-            labels_map[sub[8]["idx"]] = "(C)"
-            # C浪進入 0.618 ~ 2.0 倍 A浪或已破 A 浪終點，即視為 C浪尾準備反手區
-            broke_a = (pc <= pa) if imp_dir == "UP" else (pc >= pa)
-            in_c_zone = (broke_a or c_ratio >= 0.618) and c_ratio <= 2.2
-            t_dir = "LONG" if imp_dir == "UP" else "SHORT"
-            cand = {
-                "score": base_score + 25.0,
-                "labels": labels_map,
-                "wave_dir": imp_dir,
-                "wave_name": f"ABC修正 (C)浪尾(擬翻{'多' if t_dir == 'LONG' else '空'})" if in_c_zone else "ABC修正 (C)浪推進中",
-                "setup_zone": "WAVEC_END" if in_c_zone else None,
-                "target_dir": t_dir if in_c_zone else None,
-                "anchor_pivot": sub[8],
-                "invalidation_price": pc,
-            }
-            if cand["score"] > best_score:
-                best_score = cand["score"]
-                best_match = cand
+            abc_res = _match_abc_5pivots(sub[4:9])
+            if abc_res:
+                merged_labels = {**labels_map, **abc_res["labels"]}
+                cand = {
+                    **empty_res,
+                    **abc_res,
+                    "score": base_score + 30.0,
+                    "labels": merged_labels,
+                }
+                if cand["score"] > best_score:
+                    best_score = cand["score"]
+                    best_match = cand
 
-    # 2. 檢查進行中的推動浪 (1)-(2)-(3)-(4) [5點]、(1)-(2)-(3) 或 獨立 (A)-(B)-(C) [4點]、(1)-(2) 或 (A)-(B) [3點]
+    # 2. 直接以最近 5 點檢查獨立四大 ABC 修正結構（含 🔥 奔跑型 ABC！）
     if m >= 5:
+        abc5 = _match_abc_5pivots(pivots[m - 5 :])
+        if abc5 and abc5["score"] > best_score:
+            best_score = abc5["score"]
+            best_match = {**empty_res, **abc5}
+
+    # 3. 檢查進行中的推動第 4 浪 [5點: P0..P4]
+    if m >= 5 and 92.0 > best_score:
         sub5 = pivots[m - 5 :]
         v = [p["value"] for p in sub5]
         if sub5[0]["kind"] == "L":
             w1 = v[1] - v[0]
             if w1 > 0 and v[2] > v[0] and v[3] > v[1] and v[4] > v[2] and v[4] >= v[1] - 0.08 * w1:
-                cand = {
+                best_score = 92.0
+                best_match = {
+                    **empty_res,
                     "score": 92.0,
-                    "labels": {
-                        sub5[1]["idx"]: "(1)",
-                        sub5[2]["idx"]: "(2)",
-                        sub5[3]["idx"]: "(3)",
-                        sub5[4]["idx"]: "(4)",
-                    },
+                    "labels": {sub5[1]["idx"]: "(1)", sub5[2]["idx"]: "(2)", sub5[3]["idx"]: "(3)", sub5[4]["idx"]: "(4)"},
                     "wave_dir": "UP",
                     "wave_name": "多方 (4)浪整理中",
-                    "setup_zone": None,
-                    "target_dir": None,
                     "anchor_pivot": sub5[4],
                     "invalidation_price": v[1],
                 }
-                if cand["score"] > best_score:
-                    best_score = cand["score"]
-                    best_match = cand
         else:
             w1 = v[0] - v[1]
             if w1 > 0 and v[2] < v[0] and v[3] < v[1] and v[4] < v[2] and v[4] <= v[1] + 0.08 * w1:
-                cand = {
+                best_score = 92.0
+                best_match = {
+                    **empty_res,
                     "score": 92.0,
-                    "labels": {
-                        sub5[1]["idx"]: "(1)",
-                        sub5[2]["idx"]: "(2)",
-                        sub5[3]["idx"]: "(3)",
-                        sub5[4]["idx"]: "(4)",
-                    },
+                    "labels": {sub5[1]["idx"]: "(1)", sub5[2]["idx"]: "(2)", sub5[3]["idx"]: "(3)", sub5[4]["idx"]: "(4)"},
                     "wave_dir": "DOWN",
                     "wave_name": "空方 (4)浪整理中",
-                    "setup_zone": None,
-                    "target_dir": None,
                     "anchor_pivot": sub5[4],
                     "invalidation_price": v[1],
                 }
-                if cand["score"] > best_score:
-                    best_score = cand["score"]
-                    best_match = cand
 
+    # 4. 檢查 4 點結構：區分「前波大趨勢後的 (A)-(B) 修正尾（準備走 C 浪）」與「推動 (1)-(2)-(3)」
     if m >= 4:
         sub4 = pivots[m - 4 :]
-        v = [p["value"] for p in sub4]
-        # 判斷背景前波起點以區分「主升/主跌 (1)-(2)-(3)」與「拉回修正 (A)-(B)-(C)」
-        prior_vals = [p["value"] for p in pivots[max(0, m - 9) : m - 3]]
-        if sub4[0]["kind"] == "L" and v[1] > v[0] and v[2] > v[0] and v[3] > v[1]:
-            len1 = v[1] - v[0]
-            len3 = v[3] - v[2]
-            prior_high = max(prior_vals) if prior_vals else v[3]
-            # 若 P0 之前是大幅下跌、且本次三段反彈尚未過前波大高點且 C 與 A 幅度相近，視為多方反彈 ABC (C浪尾擬放空)
-            is_abc_bounce = (prior_high > v[3]) and (0.6 <= (len3 / len1) <= 1.65) and (v[0] <= min(prior_vals))
-            if is_abc_bounce:
-                cand = {
-                    "score": 88.0,
-                    "labels": {sub4[1]["idx"]: "(A)", sub4[2]["idx"]: "(B)", sub4[3]["idx"]: "(C)"},
-                    "wave_dir": "DOWN",
-                    "wave_name": "反彈ABC (C)浪尾(擬翻空)",
-                    "setup_zone": "WAVEC_END",
-                    "target_dir": "SHORT",
-                    "anchor_pivot": sub4[3],
-                    "invalidation_price": v[3],
-                }
-            else:
-                cand = {
+        vp, v0, v1, v2 = [p["value"] for p in sub4]
+
+        # 4a. 前波大跌 (vp -> v0) 後出現反彈 (A) + 回測 (B)：準備接反彈 (C) 浪或留意奔跑型 B 浪破底
+        if sub4[0]["kind"] == "H" and v0 < vp and v1 > v0:
+            prior_drop = vp - v0
+            len_a = v1 - v0
+            if prior_drop >= 1.45 * len_a:
+                b_a = abs(v1 - v2) / len_a if len_a > 0 else 0.0
+                if v0 <= v2 < v1 and 0.25 <= b_a <= 1.0 and live_price >= v0 and 90.5 > best_score:
+                    best_score = 90.5
+                    best_match = {
+                        **empty_res,
+                        "abc_type": "AB_DEVELOPING",
+                        "score": 90.5,
+                        "labels": {sub4[2]["idx"]: "(A)", sub4[3]["idx"]: "(B)"},
+                        "wave_dir": "UP",
+                        "wave_name": "反彈ABC (B)浪尾(擬接C浪)",
+                        "setup_zone": "WAVEB_END",
+                        "target_dir": "LONG",
+                        "anchor_pivot": sub4[3],
+                        "invalidation_price": v0,
+                    }
+                elif v2 < v0 and 1.0 < b_a <= 1.75 and 88.5 > best_score:
+                    best_score = 88.5
+                    best_match = {
+                        **empty_res,
+                        "abc_type": "RUNNING_B",
+                        "score": 88.5,
+                        "labels": {sub4[2]["idx"]: "(A)", sub4[3]["idx"]: "(B)破低"},
+                        "label_styles": {sub4[2]["idx"]: "running", sub4[3]["idx"]: "running"},
+                        "wave_dir": "DOWN",
+                        "wave_name": "空方強勢 (B)浪破低(留意奔跑型C浪反彈)",
+                        "anchor_pivot": sub4[3],
+                    }
+
+        # 4b. 前波大漲 (vp -> v0) 後出現拉回 (A) + 反彈 (B)：準備接下殺 (C) 浪或留意奔跑型 B 浪過高
+        elif sub4[0]["kind"] == "L" and v0 > vp and v1 < v0:
+            prior_rise = v0 - vp
+            len_a = v0 - v1
+            if prior_rise >= 1.45 * len_a:
+                b_a = abs(v2 - v1) / len_a if len_a > 0 else 0.0
+                if v1 < v2 <= v0 and 0.25 <= b_a <= 1.0 and live_price <= v0 and 90.5 > best_score:
+                    best_score = 90.5
+                    best_match = {
+                        **empty_res,
+                        "abc_type": "AB_DEVELOPING",
+                        "score": 90.5,
+                        "labels": {sub4[2]["idx"]: "(A)", sub4[3]["idx"]: "(B)"},
+                        "wave_dir": "DOWN",
+                        "wave_name": "拉回ABC (B)浪尾(擬接C浪)",
+                        "setup_zone": "WAVEB_END",
+                        "target_dir": "SHORT",
+                        "anchor_pivot": sub4[3],
+                        "invalidation_price": v0,
+                    }
+                elif v2 > v0 and 1.0 < b_a <= 1.75 and 88.5 > best_score:
+                    best_score = 88.5
+                    best_match = {
+                        **empty_res,
+                        "abc_type": "RUNNING_B",
+                        "score": 88.5,
+                        "labels": {sub4[2]["idx"]: "(A)", sub4[3]["idx"]: "(B)過高"},
+                        "label_styles": {sub4[2]["idx"]: "running", sub4[3]["idx"]: "running"},
+                        "wave_dir": "UP",
+                        "wave_name": "多方強勢 (B)浪過高(留意奔跑型C浪回測)",
+                        "anchor_pivot": sub4[3],
+                    }
+
+        # 4c. 推動 (1)-(2)-(3) 主升/主跌
+        if 86.0 > best_score:
+            if sub4[0]["kind"] == "L" and v0 > vp and v1 > vp and v2 > v0:
+                best_score = 86.0
+                best_match = {
+                    **empty_res,
                     "score": 86.0,
                     "labels": {sub4[1]["idx"]: "(1)", sub4[2]["idx"]: "(2)", sub4[3]["idx"]: "(3)"},
                     "wave_dir": "UP",
                     "wave_name": "多方 (3)浪主升推進中",
-                    "setup_zone": None,
-                    "target_dir": None,
                     "anchor_pivot": sub4[3],
-                    "invalidation_price": v[2],
+                    "invalidation_price": v1,
                 }
-            if cand["score"] > best_score:
-                best_score = cand["score"]
-                best_match = cand
-
-        elif sub4[0]["kind"] == "H" and v[1] < v[0] and v[2] < v[0] and v[3] < v[1]:
-            len1 = v[0] - v[1]
-            len3 = v[2] - v[3]
-            prior_low = min(prior_vals) if prior_vals else v[3]
-            is_abc_pullback = (prior_low < v[3]) and (0.6 <= (len3 / len1) <= 1.65) and (v[0] >= max(prior_vals))
-            if is_abc_pullback:
-                cand = {
-                    "score": 88.0,
-                    "labels": {sub4[1]["idx"]: "(A)", sub4[2]["idx"]: "(B)", sub4[3]["idx"]: "(C)"},
-                    "wave_dir": "UP",
-                    "wave_name": "拉回ABC (C)浪尾(擬翻多)",
-                    "setup_zone": "WAVEC_END",
-                    "target_dir": "LONG",
-                    "anchor_pivot": sub4[3],
-                    "invalidation_price": v[3],
-                }
-            else:
-                cand = {
+            elif sub4[0]["kind"] == "H" and v0 < vp and v1 < vp and v2 < v0:
+                best_score = 86.0
+                best_match = {
+                    **empty_res,
                     "score": 86.0,
                     "labels": {sub4[1]["idx"]: "(1)", sub4[2]["idx"]: "(2)", sub4[3]["idx"]: "(3)"},
                     "wave_dir": "DOWN",
                     "wave_name": "空方 (3)浪主跌推進中",
-                    "setup_zone": None,
-                    "target_dir": None,
                     "anchor_pivot": sub4[3],
-                    "invalidation_price": v[2],
+                    "invalidation_price": v1,
                 }
-            if cand["score"] > best_score:
-                best_score = cand["score"]
-                best_match = cand
 
-    # 3. 檢查最新 3 點結構 (1)-(2) 回檔尾 (準備做第 3 浪主升/主跌)
+    # 5. 檢查最新 3 點結構 (1)-(2) 回檔尾（準備接第 3 浪主升/主跌）
     if best_match is None or best_match["setup_zone"] is None:
         sub3 = pivots[m - 3 :]
         v = [p["value"] for p in sub3]
         if sub3[0]["kind"] == "L" and v[1] > v[0] and v[0] < v[2] < v[1]:
             w1 = v[1] - v[0]
             retrace = (v[1] - v[2]) / w1 if w1 > 0 else 0.0
-            in_w2_zone = 0.28 <= retrace <= 0.88 and v[0] < live_price < (v[1] + 0.1 * w1)
-            if in_w2_zone and best_score < 95.0:
+            if 0.28 <= retrace <= 0.88 and v[0] < live_price < (v[1] + 0.1 * w1) and best_score < 90.0:
                 best_match = {
+                    **empty_res,
                     "score": 90.0,
                     "labels": {sub3[1]["idx"]: "(1)", sub3[2]["idx"]: "(2)"},
                     "wave_dir": "UP",
@@ -534,9 +706,9 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
         elif sub3[0]["kind"] == "H" and v[1] < v[0] and v[1] < v[2] < v[0]:
             w1 = v[0] - v[1]
             retrace = (v[2] - v[1]) / w1 if w1 > 0 else 0.0
-            in_w2_zone = 0.28 <= retrace <= 0.88 and (v[1] - 0.1 * w1) < live_price < v[0]
-            if in_w2_zone and best_score < 95.0:
+            if 0.28 <= retrace <= 0.88 and (v[1] - 0.1 * w1) < live_price < v[0] and best_score < 90.0:
                 best_match = {
+                    **empty_res,
                     "score": 90.0,
                     "labels": {sub3[1]["idx"]: "(1)", sub3[2]["idx"]: "(2)"},
                     "wave_dir": "DOWN",
@@ -548,9 +720,7 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
                 }
 
     if best_match is None:
-        last_p = pivots[-1]
-        prev_p = pivots[-2]
-        up_leg = last_p["value"] > prev_p["value"]
+        up_leg = pivots[-1]["value"] > pivots[-2]["value"]
         return {
             **empty_res,
             "wave_dir": "UP" if up_leg else "DOWN",
@@ -560,6 +730,38 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
     return best_match
 
 
+def _augment_historical_abc_labels(
+    recent_pivots: list[dict[str, Any]],
+    active_labels: dict[int, str],
+    active_styles: dict[int, str],
+) -> tuple[dict[int, str], dict[int, str]]:
+    """
+    在目前畫面可見的近期轉折點中，額外標出已完成且不與當下浪位重疊的歷史 ABC / 奔跑型 ABC，
+    方便使用者直接在圖上復盤辨識 ABC 波與奔跑型結構。
+    """
+    labels = dict(active_labels)
+    styles = dict(active_styles)
+    min_active_idx = min(labels.keys()) if labels else 10**9
+    added_sets = 0
+
+    k = len(recent_pivots) - 5
+    while k >= 0 and added_sets < 1:
+        window = recent_pivots[k : k + 5]
+        # 僅標註位於當前活躍標記左側、不重疊的最近一組歷史 ABC / 奔跑型，維持畫面極簡不雜亂
+        if window[4]["idx"] < min_active_idx and all(p["idx"] not in labels for p in window[2:]):
+            matched = _match_abc_5pivots(window)
+            if matched:
+                labels.update(matched["labels"])
+                styles.update(matched.get("label_styles") or {})
+                min_active_idx = window[2]["idx"]
+                added_sets += 1
+                k -= 3
+                continue
+        k -= 1
+
+    return labels, styles
+
+
 def _find_5m_small_123(
     bars_5m: list[dict[str, Any]],
     pivots_5m: list[dict[str, Any]],
@@ -567,14 +769,10 @@ def _find_5m_small_123(
     anchor_60m_time: Any,
     live_price: float,
 ) -> tuple[int, float | None, float | None, str]:
-    """
-    當 Step 1 (60分K 進入轉折準備區) 成立時，檢查 5分K 是否走出小 1-2-3 結構。
-    回傳: (step: 1|2|3, trigger_price, stop_price, detail_msg)
-    """
+    """當 Step 1 成立時，檢查 5分K 是否走出小 1-2-3 結構。"""
     if not bars_5m or len(pivots_5m) < 2:
         return 1, None, None, "等待 5分K 走出小1-2止穩結構"
 
-    # 60分K 時間戳為該小時結束時間，往前預留 75 分鐘以涵蓋該小時內真實出現的 5分K 極值點
     min_time = (int(anchor_60m_time) - 4500) if isinstance(anchor_60m_time, (int, float)) else 0
     recent_pivs = [p for p in pivots_5m if isinstance(p["time"], (int, float)) and p["time"] >= min_time]
     if len(recent_pivs) < 2:
@@ -593,10 +791,6 @@ def _find_5m_small_123(
             return 1, None, p0["value"], "5分K 持續探底中，等待止跌"
 
         after_p0 = recent_pivs[p0_pos + 1 :]
-        if not after_p0:
-            # 檢查 K 棒是否已自 P0 拉出初步小反彈 + 小回檔
-            return 1, None, p0["value"], f"5分K 初步止跌(守 {int(p0['value'])})，等待小1-2結構"
-
         p1 = next((p for p in after_p0 if p["kind"] == "H"), None)
         if p1 is None:
             return 1, None, p0["value"], f"5分K 初步止跌(守 {int(p0['value'])})，等待小1浪高點"
@@ -604,7 +798,6 @@ def _find_5m_small_123(
         p1_idx_in_after = after_p0.index(p1)
         p2 = next((p for p in after_p0[p1_idx_in_after + 1 :] if p["kind"] == "L"), None)
 
-        # 若尚未形成正式 P2 轉折，檢查 K 棒自 P1 後是否已有小幅回檔整理且不破 P0
         has_pullback = False
         if p2 is not None and p2["value"] > p0["value"]:
             has_pullback = True
@@ -622,7 +815,6 @@ def _find_5m_small_123(
             return 3, trigger, stop, f"突破 5分K 小1浪高 {int(trigger)}，多單進場觸發！"
         return 2, trigger, stop, f"5分K 小1-2完成，突破 {int(trigger)} 觸發做多"
 
-    # target_dir == "SHORT"
     high_candidates = [(i, p) for i, p in enumerate(recent_pivs) if p["kind"] == "H"]
     if not high_candidates:
         return 1, None, None, "等待 5分K 見頂打出第一高點"
@@ -632,9 +824,6 @@ def _find_5m_small_123(
         return 1, None, p0["value"], "5分K 持續創高中，等待止漲"
 
     after_p0 = recent_pivs[p0_pos + 1 :]
-    if not after_p0:
-        return 1, None, p0["value"], f"5分K 初步遇壓(守 {int(p0['value'])})，等待小1-2結構"
-
     p1 = next((p for p in after_p0 if p["kind"] == "L"), None)
     if p1 is None:
         return 1, None, p0["value"], f"5分K 初步遇壓(守 {int(p0['value'])})，等待小1浪低點"
@@ -663,13 +852,9 @@ def _find_5m_small_123(
 def _build_chart_overlays_for_tf(
     pivots: list[dict[str, Any]],
     wave_info: dict[str, Any],
-    max_pivots: int = 15,
+    max_pivots: int = 16,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """
-    將指定週期之近期波段轉折點轉為前端 Lightweight Charts 所需之:
-      (confirmed_line, developing_line, markers)
-    只取最近 max_pivots 個關鍵轉折點，保持畫面極簡清晰。
-    """
+    """將近期波段轉折點轉為前端虛線折線與浪位標籤（奔跑型 ABC 以亮青色高亮顯示）。"""
     if not pivots:
         return [], [], []
 
@@ -684,14 +869,24 @@ def _build_chart_overlays_for_tf(
             {"time": recent[-1]["time"], "value": recent[-1]["value"]},
         ]
 
-    labels_map: dict[int, str] = wave_info.get("labels") or {}
+    labels_map, styles_map = _augment_historical_abc_labels(
+        recent,
+        wave_info.get("labels") or {},
+        wave_info.get("label_styles") or {},
+    )
+
     markers: list[dict[str, Any]] = []
     for p in recent:
         lbl = labels_map.get(p["idx"])
         if not lbl:
             continue
-        is_corr = lbl in ("(A)", "(B)", "(C)")
-        color = "#f59e0b" if is_corr else "#c084fc"
+        style = styles_map.get(p["idx"], "")
+        if style == "running" or "奔跑" in lbl:
+            color = "#22d3ee"  # 亮青色突顯奔跑型強勢 ABC
+        elif lbl.startswith("(A)") or lbl.startswith("(B)") or lbl.startswith("(C)"):
+            color = "#f59e0b"  # 琥珀金色標示一般 ABC 修正波
+        else:
+            color = "#c084fc"  # 亮紫色標示 (1)~(5) 推動浪
         markers.append(
             {
                 "time": p["time"],
@@ -709,10 +904,7 @@ def analyze_all_timeframes(
     candles_by_tf: dict[str, list[dict[str, Any]]],
     live_price: float,
 ) -> dict[str, dict[str, Any]]:
-    """
-    一次完成 1d / 60m / 5m 三週期波浪運算與跨週期 Step 1~3 進場順序評估，
-    供 API 單一週期查詢與 WebSocket 即時推播共用，避免重複計算。
-    """
+    """一次完成 1d / 60m / 5m 三週期波浪運算（含奔跑型 ABC）與跨週期 Step 1~3 進場順序評估。"""
     bars_1d = candles_by_tf.get("1d") or []
     bars_60m = candles_by_tf.get("60m") or []
     bars_5m = candles_by_tf.get("5m") or []
@@ -735,7 +927,7 @@ def analyze_all_timeframes(
     direction: str | None = info_60m.get("target_dir")
     trigger_price: float | None = None
     stop_price: float | None = None
-    detail_msg = "60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾），觀望等待"
+    detail_msg = "60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾・奔跑型），觀望等待"
 
     if info_60m.get("setup_zone") and direction in ("LONG", "SHORT"):
         anchor = info_60m.get("anchor_pivot") or {}
@@ -751,6 +943,7 @@ def analyze_all_timeframes(
         "day_bias": day_bias,
         "day_wave": info_1d["wave_name"],
         "h1_wave": info_60m["wave_name"],
+        "h1_abc_type": info_60m.get("abc_type"),
         "setup_zone": info_60m.get("setup_zone"),
         "step": step,
         "direction": direction,
@@ -771,6 +964,7 @@ def analyze_all_timeframes(
             "developing_line": developing_line,
             "markers": markers,
             "tf_wave_name": info["wave_name"],
+            "tf_abc_type": info.get("abc_type"),
             "entry_plan": entry_plan,
         }
     return out

@@ -281,13 +281,19 @@ async def fetch_finmind_day_only_daily(client: httpx.AsyncClient, days: int = 73
 
 
 def merge_history_bars(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    永久保留 existing 中較早的長天期歷史 K 棒（如期交所 30 日回補基底），
+    並疊加更新 incoming 最新區間，同時保護最右側已由即時 Tick 推進的高低收價。
+    """
     if not incoming:
         return existing
     if not existing:
         return incoming
 
     live_last = existing[-1]
-    merged: dict[Any, dict[str, Any]] = {b["time"]: b for b in incoming}
+    merged: dict[Any, dict[str, Any]] = {b["time"]: b for b in existing}
+    for b in incoming:
+        merged[b["time"]] = b
 
     if live_last["time"] in merged:
         hist_bar = merged[live_last["time"]]
@@ -305,6 +311,34 @@ def merge_history_bars(existing: list[dict[str, Any]], incoming: list[dict[str, 
     return [merged[k] for k in sorted(merged.keys())]
 
 
+def load_local_seed_history() -> None:
+    """啟動時預先載入 static/seed_history.json 之 30+ 日長天期分 K 與日 K 基底。"""
+    seed_path = STATIC_DIR / "seed_history.json"
+    if not seed_path.exists():
+        return
+    try:
+        seed = json.loads(seed_path.read_text(encoding="utf-8"))
+        modes = seed.get("modes") or {}
+        full_m = modes.get("full") or seed.get("candles") or {}
+        day_m = modes.get("day") or {}
+        f5 = full_m.get("5m") or []
+        f60 = full_m.get("60m") or []
+        f1d = full_m.get("1d") or []
+        d1d = day_m.get("1d") or []
+        if f5:
+            state.candles["full"]["5m"] = f5
+            state.candles["day"]["5m"] = day_m.get("5m") or filter_day_session_bars(f5)
+        if f60:
+            state.candles["full"]["60m"] = f60
+            state.candles["day"]["60m"] = day_m.get("60m") or filter_day_session_bars(f60)
+        if f1d:
+            state.candles["full"]["1d"] = f1d
+        if d1d:
+            state.candles["day"]["1d"] = d1d
+    except Exception as exc:
+        logger.warning("Failed to preload seed_history.json: %s", exc)
+
+
 async def sync_all_history(client: httpx.AsyncClient, initial: bool = False) -> None:
     tasks = [
         fetch_yahoo_kbars(client, "5m", is_daily=False),
@@ -315,39 +349,33 @@ async def sync_all_history(client: httpx.AsyncClient, initial: bool = False) -> 
     res_5m, res_60m, res_full_1d, res_day_1d = await asyncio.gather(*tasks, return_exceptions=True)
 
     if isinstance(res_5m, list) and res_5m:
-        state.candles["full"]["5m"] = res_5m if initial else merge_history_bars(state.candles["full"]["5m"], res_5m)
-        day_5m = filter_day_session_bars(res_5m)
+        state.candles["full"]["5m"] = merge_history_bars(state.candles["full"]["5m"], res_5m)
+        day_5m = filter_day_session_bars(state.candles["full"]["5m"])
         if day_5m:
-            state.candles["day"]["5m"] = day_5m if initial else merge_history_bars(state.candles["day"]["5m"], day_5m)
+            state.candles["day"]["5m"] = merge_history_bars(state.candles["day"]["5m"], day_5m)
     elif isinstance(res_5m, Exception):
         logger.warning("Failed to sync 5m kbars: %s", res_5m)
 
     if isinstance(res_60m, list) and res_60m:
-        state.candles["full"]["60m"] = res_60m if initial else merge_history_bars(state.candles["full"]["60m"], res_60m)
-        day_60m = filter_day_session_bars(res_60m)
+        state.candles["full"]["60m"] = merge_history_bars(state.candles["full"]["60m"], res_60m)
+        day_60m = filter_day_session_bars(state.candles["full"]["60m"])
         if day_60m:
-            state.candles["day"]["60m"] = day_60m if initial else merge_history_bars(state.candles["day"]["60m"], day_60m)
+            state.candles["day"]["60m"] = merge_history_bars(state.candles["day"]["60m"], day_60m)
     elif isinstance(res_60m, Exception):
         logger.warning("Failed to sync 60m kbars: %s", res_60m)
 
     if isinstance(res_full_1d, list) and res_full_1d:
-        state.candles["full"]["1d"] = (
-            res_full_1d if initial else merge_history_bars(state.candles["full"]["1d"], res_full_1d)
-        )
+        state.candles["full"]["1d"] = merge_history_bars(state.candles["full"]["1d"], res_full_1d)
     else:
         try:
             fallback_1d = await fetch_yahoo_kbars(client, "d", is_daily=True)
             if fallback_1d:
-                state.candles["full"]["1d"] = (
-                    fallback_1d if initial else merge_history_bars(state.candles["full"]["1d"], fallback_1d)
-                )
+                state.candles["full"]["1d"] = merge_history_bars(state.candles["full"]["1d"], fallback_1d)
         except Exception as exc:
             logger.warning("Failed to sync fallback full 1d kbars: %s", exc)
 
     if isinstance(res_day_1d, list) and res_day_1d:
-        state.candles["day"]["1d"] = (
-            res_day_1d if initial else merge_history_bars(state.candles["day"]["1d"], res_day_1d)
-        )
+        state.candles["day"]["1d"] = merge_history_bars(state.candles["day"]["1d"], res_day_1d)
     elif isinstance(res_day_1d, Exception):
         logger.warning("Failed to sync FinMind day-only 1d kbars: %s", res_day_1d)
 
@@ -633,6 +661,7 @@ async def broadcast_live_update() -> None:
 
 
 async def background_worker() -> None:
+    load_local_seed_history()
     async with httpx.AsyncClient(follow_redirects=True) as client:
         try:
             await sync_all_history(client, initial=True)

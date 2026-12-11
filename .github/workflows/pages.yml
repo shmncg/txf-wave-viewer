@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -31,11 +31,20 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Refresh seed_history.json
+      - name: Accumulate latest K-bars into seed_history.json
         continue-on-error: true
         run: |
           pip install -r requirements.txt
           python scripts/build_seed.py
+
+      - name: Persist accumulated seed_history.json on scheduled runs
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add static/seed_history.json
+          git diff --cached --quiet || git commit -m "chore(data): 自動累加最新台指近全與台指近分K歷史" && git push
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

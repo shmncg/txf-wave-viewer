@@ -819,12 +819,20 @@
       if (!resp.ok) return;
       const seed = await resp.json();
       if (seed && seed.modes) {
-        cloudState.candles.full['5m'] = seed.modes.full['5m'] || [];
-        cloudState.candles.full['60m'] = seed.modes.full['60m'] || [];
+        const f5 = seed.modes.full['5m'] || [];
+        const f60 = seed.modes.full['60m'] || [];
+        cloudState.candles.full['5m'] = f5;
+        cloudState.candles.full['60m'] = f60;
         cloudState.candles.full['1d'] = seed.modes.full['1d'] || [];
-        cloudState.candles.day['5m'] = seed.modes.day['5m'] || [];
-        cloudState.candles.day['60m'] = seed.modes.day['60m'] || [];
-        cloudState.candles.day['1d'] = seed.modes.day['1d'] || [];
+        cloudState.candles.day['5m'] =
+          seed.modes.day && seed.modes.day['5m'] && seed.modes.day['5m'].length
+            ? seed.modes.day['5m']
+            : f5.filter((b) => isDaySessionBar(b.time));
+        cloudState.candles.day['60m'] =
+          seed.modes.day && seed.modes.day['60m'] && seed.modes.day['60m'].length
+            ? seed.modes.day['60m']
+            : f60.filter((b) => isDaySessionBar(b.time));
+        cloudState.candles.day['1d'] = (seed.modes.day && seed.modes.day['1d']) || [];
       } else if (seed && seed.candles) {
         const f5 = seed.candles['5m'] || [];
         const f60 = seed.candles['60m'] || [];

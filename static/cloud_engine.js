@@ -1,7 +1,7 @@
 /**
- * 台指近全 雲端無伺服器引擎 (GitHub Pages / 靜態網址專用)
- * 結合 seed_history.json 多週歷史基底 + 鉅亨網 CORS 公開端點 (ws.api.cnyes.com) 即時全盤分K/日K與秒級報價，
- * 並於瀏覽器端完整執行 ATR(14) 動態波浪定位 (1-5 / 四大 A-B-C 含奔跑型) 與 Step 1->2->3 進場順序判斷。
+ * 台指近全 (full) / 台指近・純日盤 (day) 雙版本雲端無伺服器引擎 (GitHub Pages / 靜態網址專用)
+ * - 台指近全：整合 seed_history + 鉅亨網 CORS 端點全盤分K/日K與秒級報價
+ * - 台指近(純日盤)：嚴格過濾 08:45~13:45 一般交易時段分K + FinMind CORS 官方純日盤日K（保留 08:45 跳空缺口，夜盤時段鎖定日盤收盤不跳動）
  */
 (function () {
   const TW_OFFSET_SEC = 8 * 3600;
@@ -9,13 +9,18 @@
     'https://ws.api.cnyes.com/ws/api/v1/charting/history?resolution=5&symbol=TWF:TXF:FUTURES&quote=1';
   const CNYES_1D_URL = (nowTs, oldTs) =>
     `https://ws.api.cnyes.com/ws/api/v1/charting/history?resolution=D&symbol=TWF:TXF:FUTURES&from=${nowTs}&to=${oldTs}`;
+  const FINMIND_DAY_1D_URL = (startDate) =>
+    `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanFuturesDaily&data_id=TX&start_date=${encodeURIComponent(startDate)}`;
 
   const ATR_MULT = { '1d': 1.5, '60m': 1.8, '5m': 2.0 };
 
   const cloudState = {
-    candles: { '5m': [], '60m': [], '1d': [] },
-    quote: null,
-    waveByTf: null,
+    candles: {
+      full: { '5m': [], '60m': [], '1d': [] },
+      day: { '5m': [], '60m': [], '1d': [] },
+    },
+    quotes: { full: null, day: null },
+    waveByMode: { full: null, day: null },
     initialized: false,
     pollTimer: null,
     onTickCallback: null,
@@ -45,9 +50,22 @@
     return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}:${String(p.second).padStart(2, '0')}`;
   }
 
-  function detectSessionLabel(isTradingFlag) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const p = twPartsFromEpoch(nowSec);
+  function isDaySessionBar(endTsSec) {
+    const p = twPartsFromEpoch(endTsSec);
+    if (p.weekday === 0 || p.weekday === 6) return false;
+    const hhmm = p.hour * 100 + p.minute;
+    return hhmm > 845 && hhmm <= 1345;
+  }
+
+  function isDaySessionNow() {
+    const p = twPartsFromEpoch(Math.floor(Date.now() / 1000));
+    if (p.weekday < 1 || p.weekday > 5) return false;
+    const hhmm = p.hour * 100 + p.minute;
+    return hhmm >= 845 && hhmm <= 1345;
+  }
+
+  function detectFullSessionLabel(isTradingFlag) {
+    const p = twPartsFromEpoch(Math.floor(Date.now() / 1000));
     const hhmm = p.hour * 100 + p.minute;
     const isWeekday = p.weekday >= 1 && p.weekday <= 5;
 
@@ -73,10 +91,10 @@
     return (Math.floor(startTs / 3600) + 1) * 3600;
   }
 
-  function calcTradingDayStrNow() {
+  function calcTradingDayStrNow(includeNight = true) {
     let ts = Math.floor(Date.now() / 1000);
     let p = twPartsFromEpoch(ts);
-    if (p.hour >= 15) {
+    if (includeNight && p.hour >= 15) {
       ts += 86400;
       p = twPartsFromEpoch(ts);
     }
@@ -232,7 +250,6 @@
     const [pPrev, p0, pa, pb, pc] = sub5;
     const vp = pPrev.value, v0 = p0.value, va = pa.value, vb = pb.value, vc = pc.value;
 
-    // 多頭趨勢中之回檔 ABC
     if (pPrev.kind === 'L' && p0.kind === 'H') {
       const priorRise = v0 - vp, lenA = v0 - va, lenB = vb - va, lenC = vb - vc;
       if (priorRise <= 0 || lenA <= 0 || lenB <= 0 || lenC <= 0) return null;
@@ -297,7 +314,6 @@
       }
     }
 
-    // 空頭趨勢中之反彈 ABC
     if (pPrev.kind === 'H' && p0.kind === 'L') {
       const priorDrop = vp - v0, lenA = va - v0, lenB = va - vb, lenC = vc - vb;
       if (priorDrop <= 0 || lenA <= 0 || lenB <= 0 || lenC <= 0) return null;
@@ -772,20 +788,57 @@
 
   // ==================== 資料同步與每 2.5 秒即時輪詢 ====================
 
+  function refreshDayClosedQuoteFromBars() {
+    if (isDaySessionNow()) return;
+    const d1 = cloudState.candles.day['1d'];
+    if (!d1.length) return;
+    const last = d1.at(-1);
+    const prev = d1.length >= 2 ? d1.at(-2) : last;
+    const diff = Number((last.close - prev.close).toFixed(2));
+    const pct = prev.close ? Number(((diff / prev.close) * 100).toFixed(2)) : 0;
+    cloudState.quotes.day = {
+      symbol: '台指近',
+      contract: '近月日盤(雲端)',
+      price: last.close,
+      change: diff,
+      pct,
+      open: last.open,
+      high: last.high,
+      low: last.low,
+      ref_price: prev.close,
+      volume: last.volume,
+      session: '日盤已收盤',
+      is_trading: false,
+      updated_at: '13:45:00',
+    };
+  }
+
   async function loadSeedBaseline() {
     try {
       const resp = await fetch('./seed_history.json', { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
       if (!resp.ok) return;
       const seed = await resp.json();
-      if (seed && seed.candles) {
-        cloudState.candles['5m'] = seed.candles['5m'] || [];
-        cloudState.candles['60m'] = seed.candles['60m'] || [];
-        cloudState.candles['1d'] = seed.candles['1d'] || [];
+      if (seed && seed.modes) {
+        cloudState.candles.full['5m'] = seed.modes.full['5m'] || [];
+        cloudState.candles.full['60m'] = seed.modes.full['60m'] || [];
+        cloudState.candles.full['1d'] = seed.modes.full['1d'] || [];
+        cloudState.candles.day['5m'] = seed.modes.day['5m'] || [];
+        cloudState.candles.day['60m'] = seed.modes.day['60m'] || [];
+        cloudState.candles.day['1d'] = seed.modes.day['1d'] || [];
+      } else if (seed && seed.candles) {
+        const f5 = seed.candles['5m'] || [];
+        const f60 = seed.candles['60m'] || [];
+        cloudState.candles.full['5m'] = f5;
+        cloudState.candles.full['60m'] = f60;
+        cloudState.candles.full['1d'] = seed.candles['1d'] || [];
+        cloudState.candles.day['5m'] = f5.filter((b) => isDaySessionBar(b.time));
+        cloudState.candles.day['60m'] = f60.filter((b) => isDaySessionBar(b.time));
       }
+      refreshDayClosedQuoteFromBars();
     } catch (_) {}
   }
 
-  async function syncDailyFromCnyes() {
+  async function syncFullDailyFromCnyes() {
     const nowTs = Math.floor(Date.now() / 1000) + 86400 * 5;
     const oldTs = nowTs - 86400 * 730;
     const resp = await fetch(CNYES_1D_URL(nowTs, oldTs), { signal: AbortSignal.timeout(8000) });
@@ -806,7 +859,45 @@
       });
     }
     if (daily.length) {
-      cloudState.candles['1d'] = mergeBarsByTime(cloudState.candles['1d'], daily);
+      cloudState.candles.full['1d'] = mergeBarsByTime(cloudState.candles.full['1d'], daily);
+    }
+  }
+
+  async function syncDayOnlyDailyFromFinMind() {
+    const startSec = Math.floor(Date.now() / 1000) - 86400 * 730;
+    const startDate = formatTwDate(startSec);
+    const resp = await fetch(FINMIND_DAY_1D_URL(startDate), { signal: AbortSignal.timeout(10000) });
+    if (!resp.ok) return;
+    const json = await resp.json();
+    const rows = (json && json.data) || [];
+    const byDate = new Map();
+    for (const r of rows) {
+      if (r.trading_session !== 'position') continue;
+      const cd = String(r.contract_date || '').trim();
+      if (cd.length !== 6 || !/^\d{6}$/.test(cd)) continue;
+      const cVal = Number(r.close || 0);
+      const oVal = Number(r.open || 0);
+      if (cVal <= 0 || oVal <= 0) continue;
+      const dStr = String(r.date || '').trim();
+      const prev = byDate.get(dStr);
+      if (!prev || cd < prev.cd) {
+        byDate.set(dStr, {
+          cd,
+          bar: {
+            time: dStr,
+            open: oVal,
+            high: Number(r.max || cVal),
+            low: Number(r.min || cVal),
+            close: cVal,
+            volume: Math.round(Number(r.volume || 0)),
+          },
+        });
+      }
+    }
+    const dayBars = [...byDate.values()].map((x) => x.bar).toSorted((a, b) => a.time.localeCompare(b.time));
+    if (dayBars.length) {
+      cloudState.candles.day['1d'] = mergeBarsByTime(cloudState.candles.day['1d'], dayBars);
+      refreshDayClosedQuoteFromBars();
     }
   }
 
@@ -820,6 +911,8 @@
 
     const incoming5m = [];
     const bucket60m = new Map();
+    const dayIncoming5m = [];
+    const dayBucket60m = new Map();
 
     for (let i = t.length - 1; i >= 0; i--) {
       if (d.c[i] == null) continue;
@@ -837,36 +930,51 @@
 
       const end60m = calc60mEndTsFrom5mStart(startTs);
       const b60 = bucket60m.get(end60m);
-      if (!b60) {
-        bucket60m.set(end60m, { ...bar5, time: end60m });
-      } else {
+      if (!b60) bucket60m.set(end60m, { ...bar5, time: end60m });
+      else {
         b60.high = Math.max(b60.high, bar5.high);
         b60.low = Math.min(b60.low, bar5.low);
         b60.close = bar5.close;
         b60.volume += bar5.volume;
       }
+
+      if (isDaySessionBar(end5m)) {
+        dayIncoming5m.push(bar5);
+        const db60 = dayBucket60m.get(end60m);
+        if (!db60) dayBucket60m.set(end60m, { ...bar5, time: end60m });
+        else {
+          db60.high = Math.max(db60.high, bar5.high);
+          db60.low = Math.min(db60.low, bar5.low);
+          db60.close = bar5.close;
+          db60.volume += bar5.volume;
+        }
+      }
     }
 
     if (incoming5m.length) {
-      cloudState.candles['5m'] = mergeBarsByTime(cloudState.candles['5m'], incoming5m);
-      cloudState.candles['60m'] = mergeBarsByTime(cloudState.candles['60m'], [...bucket60m.values()]);
+      cloudState.candles.full['5m'] = mergeBarsByTime(cloudState.candles.full['5m'], incoming5m);
+      cloudState.candles.full['60m'] = mergeBarsByTime(cloudState.candles.full['60m'], [...bucket60m.values()]);
+    }
+    if (dayIncoming5m.length) {
+      cloudState.candles.day['5m'] = mergeBarsByTime(cloudState.candles.day['5m'], dayIncoming5m);
+      cloudState.candles.day['60m'] = mergeBarsByTime(cloudState.candles.day['60m'], [...dayBucket60m.values()]);
     }
 
     const livePrice = Number(q['6'] || (incoming5m.length ? incoming5m.at(-1).close : 0));
     const refPrice = Number(q['21'] || livePrice);
     const change = Number(q['11'] != null ? q['11'] : (livePrice - refPrice).toFixed(2));
     const pct = Number(q['56'] != null ? q['56'] : refPrice ? ((change / refPrice) * 100).toFixed(2) : 0);
-    const sess = detectSessionLabel(Boolean(q.isTrading));
+    const sessFull = detectFullSessionLabel(Boolean(q.isTrading));
     const openPrice = incoming5m.length ? incoming5m[0].open : livePrice;
 
     if (livePrice > 0) {
       for (const tf of ['5m', '60m', '1d']) {
-        const arr = cloudState.candles[tf];
+        const arr = cloudState.candles.full[tf];
         if (!arr.length) continue;
         const last = arr.at(-1);
         if (tf === '1d') {
-          const td = calcTradingDayStrNow();
-          if (last.time < td && sess.is_trading) {
+          const td = calcTradingDayStrNow(true);
+          if (last.time < td && sessFull.is_trading) {
             arr.push({ time: td, open: livePrice, high: livePrice, low: livePrice, close: livePrice, volume: Number(q['800001'] || 0) });
           } else {
             last.close = livePrice;
@@ -881,9 +989,9 @@
       }
     }
 
-    cloudState.quote = {
+    cloudState.quotes.full = {
       symbol: '台指近全',
-      contract: '近月連續(雲端)',
+      contract: '近月全盤(雲端)',
       price: livePrice,
       change,
       pct,
@@ -892,22 +1000,79 @@
       low: Number(q['13'] || livePrice),
       ref_price: refPrice,
       volume: Math.round(Number(q['800001'] || 0)),
-      session: sess.session,
-      is_trading: sess.is_trading,
+      session: sessFull.session,
+      is_trading: sessFull.is_trading,
       updated_at: formatTwClockNow(),
     };
 
-    cloudState.waveByTf = analyzeAllTimeframes(cloudState.candles, livePrice);
+    // 純日盤 (day) 即時處理：僅在 08:45~13:45 日盤時段內即時跳動，夜盤時段維持日盤收盤
+    if (isDaySessionNow() && livePrice > 0) {
+      const dayOpen = dayIncoming5m.length ? dayIncoming5m[0].open : livePrice;
+      const dayHigh = dayIncoming5m.length ? Math.max(livePrice, ...dayIncoming5m.map((b) => b.high)) : livePrice;
+      const dayLow = dayIncoming5m.length ? Math.min(livePrice, ...dayIncoming5m.map((b) => b.low)) : livePrice;
+      const dayVol = dayIncoming5m.reduce((acc, b) => acc + b.volume, 0);
+
+      for (const tf of ['5m', '60m', '1d']) {
+        const arr = cloudState.candles.day[tf];
+        if (!arr.length) continue;
+        const last = arr.at(-1);
+        if (tf === '1d') {
+          const tdDay = calcTradingDayStrNow(false);
+          if (last.time < tdDay) {
+            arr.push({ time: tdDay, open: dayOpen, high: dayHigh, low: dayLow, close: livePrice, volume: dayVol });
+          } else {
+            last.close = livePrice;
+            last.high = Math.max(last.high, dayHigh);
+            last.low = Math.min(last.low, dayLow);
+            last.volume = Math.max(last.volume, dayVol);
+          }
+        } else {
+          last.close = livePrice;
+          last.high = Math.max(last.high, livePrice);
+          last.low = Math.min(last.low, livePrice);
+        }
+      }
+
+      cloudState.quotes.day = {
+        symbol: '台指近',
+        contract: '近月日盤(雲端)',
+        price: livePrice,
+        change,
+        pct,
+        open: dayOpen,
+        high: dayHigh,
+        low: dayLow,
+        ref_price: refPrice,
+        volume: dayVol,
+        session: '日盤交易中',
+        is_trading: true,
+        updated_at: formatTwClockNow(),
+      };
+    } else {
+      refreshDayClosedQuoteFromBars();
+    }
+
+    cloudState.waveByMode.full = analyzeAllTimeframes(cloudState.candles.full, cloudState.quotes.full.price);
+    const dayPrice = cloudState.quotes.day ? cloudState.quotes.day.price : 0;
+    cloudState.waveByMode.day = analyzeAllTimeframes(cloudState.candles.day, dayPrice);
 
     if (cloudState.onTickCallback) {
+      const modesPayload = {};
+      for (const m of ['full', 'day']) {
+        modesPayload[m] = {
+          quote: cloudState.quotes[m],
+          bars: {
+            '5m': cloudState.candles[m]['5m'].at(-1) || null,
+            '60m': cloudState.candles[m]['60m'].at(-1) || null,
+            '1d': cloudState.candles[m]['1d'].at(-1) || null,
+          },
+          wave_by_tf: cloudState.waveByMode[m],
+        };
+      }
       cloudState.onTickCallback({
-        quote: cloudState.quote,
-        bars: {
-          '5m': cloudState.candles['5m'].at(-1) || null,
-          '60m': cloudState.candles['60m'].at(-1) || null,
-          '1d': cloudState.candles['1d'].at(-1) || null,
-        },
-        wave_by_tf: cloudState.waveByTf,
+        type: 'tick',
+        modes: modesPayload,
+        ...modesPayload.full,
       });
     }
   }
@@ -917,9 +1082,9 @@
     if (!cloudState.initialized) {
       cloudState.initialized = true;
       await loadSeedBaseline();
-      await Promise.allSettled([syncDailyFromCnyes(), pollLiveCnyes()]);
+      await Promise.allSettled([syncFullDailyFromCnyes(), syncDayOnlyDailyFromFinMind(), pollLiveCnyes()]);
       const scheduleNext = () => {
-        const interval = cloudState.quote && cloudState.quote.is_trading ? 2500 : 12000;
+        const interval = cloudState.quotes.full && cloudState.quotes.full.is_trading ? 2500 : 12000;
         cloudState.pollTimer = setTimeout(async () => {
           try {
             await pollLiveCnyes();
@@ -929,17 +1094,20 @@
       };
       scheduleNext();
       setInterval(() => {
-        syncDailyFromCnyes().catch(() => {});
+        syncFullDailyFromCnyes().catch(() => {});
+        syncDayOnlyDailyFromFinMind().catch(() => {});
       }, 180000);
     }
   }
 
-  function getTimeframePayload(tf) {
+  function getTimeframePayload(tf, mode = 'full') {
+    const m = mode === 'day' ? 'day' : 'full';
     return {
+      mode: m,
       tf,
-      quote: cloudState.quote,
-      candles: cloudState.candles[tf] || [],
-      wave_overlays: cloudState.waveByTf ? cloudState.waveByTf[tf] : null,
+      quote: cloudState.quotes[m],
+      candles: cloudState.candles[m][tf] || [],
+      wave_overlays: cloudState.waveByMode[m] ? cloudState.waveByMode[m][tf] : null,
     };
   }
 

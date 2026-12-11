@@ -29,6 +29,7 @@ CNYES_HISTORY_URL = (
     "https://ws.api.cnyes.com/ws/api/v1/charting/history"
     "?resolution=D&symbol=TWF:TXF:FUTURES&from={now_ts}&to={old_ts}"
 )
+FINMIND_DAILY_URL = "https://api.finmindtrade.com/api/v4/data"
 TAIFEX_QUOTE_URL = "https://mis.taifex.com.tw/futures/api/getQuoteList"
 
 HTTP_HEADERS = {
@@ -40,52 +41,70 @@ HTTP_HEADERS = {
 }
 
 
+def _make_empty_quote(symbol_name: str) -> dict[str, Any]:
+    return {
+        "symbol": symbol_name,
+        "contract": "",
+        "price": 0.0,
+        "change": 0.0,
+        "pct": 0.0,
+        "open": 0.0,
+        "high": 0.0,
+        "low": 0.0,
+        "ref_price": 0.0,
+        "volume": 0,
+        "session": "載入中",
+        "is_trading": False,
+        "updated_at": "",
+    }
+
+
 class MarketState:
     def __init__(self) -> None:
-        self.candles: dict[str, list[dict[str, Any]]] = {
-            "5m": [],
-            "60m": [],
-            "1d": [],
+        # 雙版本同時常駐記憶體："full" = 台指近全(含夜盤), "day" = 台指近(純日盤 08:45~13:45)
+        self.candles: dict[str, dict[str, list[dict[str, Any]]]] = {
+            "full": {"5m": [], "60m": [], "1d": []},
+            "day": {"5m": [], "60m": [], "1d": []},
         }
-        self.quote: dict[str, Any] = {
-            "symbol": "台指近全",
-            "contract": "",
-            "price": 0.0,
-            "change": 0.0,
-            "pct": 0.0,
-            "open": 0.0,
-            "high": 0.0,
-            "low": 0.0,
-            "ref_price": 0.0,
-            "volume": 0,
-            "session": "載入中",
-            "is_trading": False,
-            "updated_at": "",
+        self.quotes: dict[str, dict[str, Any]] = {
+            "full": _make_empty_quote("台指近全"),
+            "day": _make_empty_quote("台指近"),
         }
         self.last_market_type: str | None = None
         self.last_total_volume: int | None = None
+        self.last_day_total_volume: int | None = None
         self.clients: set[WebSocket] = set()
 
 
 state = MarketState()
 
 
-def get_wave_overlays(tf: str) -> dict[str, Any]:
-    """
-    計算指定週期之波浪虛線折線、(1)-(5)/(A)-(B)-(C) 標記點與跨週期 Step 1~3 進場順序狀態。
-    """
-    return wave_analyzer.analyze_market(tf, state.candles, state.quote["price"])
+def is_day_session_bar(ts_sec: int) -> bool:
+    """判斷分 K 結束時間戳是否屬於純日盤一般交易時段 (週一至週五 08:45 < end <= 13:45)。"""
+    dt = datetime.datetime.fromtimestamp(int(ts_sec), tz=TW_TZ)
+    if dt.weekday() >= 5:
+        return False
+    hhmm = dt.hour * 100 + dt.minute
+    return 845 < hhmm <= 1345
+
+
+def filter_day_session_bars(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [dict(b) for b in bars if isinstance(b.get("time"), int) and is_day_session_bar(b["time"])]
+
+
+def get_wave_overlays(mode: str, tf: str) -> dict[str, Any]:
+    m = mode if mode in ("full", "day") else "full"
+    return wave_analyzer.analyze_market(tf, state.candles[m], state.quotes[m]["price"])
 
 
 def detect_session(now_dt: datetime.datetime) -> tuple[str, str, bool]:
     """
-    依據台灣時間回傳 (期交所 MarketType, 顯示狀態文字, 是否盤中交易時段)
+    依據台灣時間回傳台指近全之 (期交所 MarketType, 顯示狀態文字, 是否盤中交易時段)
     MarketType: "0" = 日盤一般交易時段, "1" = 夜盤盤後交易時段
     """
-    wd = now_dt.weekday()  # 0=Mon .. 6=Sun
+    wd = now_dt.weekday()
     hhmmss = now_dt.hour * 10000 + now_dt.minute * 100 + now_dt.second
 
-    # 週一至週五
     if 0 <= wd <= 4:
         if 84500 <= hhmmss <= 134530:
             return "0", "日盤交易中", True
@@ -94,22 +113,22 @@ def detect_session(now_dt: datetime.datetime) -> tuple[str, str, bool]:
         if hhmmss >= 150000:
             return "1", "夜盤交易中", True
 
-    # 週二至週六凌晨 00:00 ~ 05:00 (歸屬前一日開啟之夜盤)
     if 1 <= wd <= 5 and hhmmss <= 50030:
         return "1", "夜盤交易中", True
 
-    # 週二至週五清晨 05:00 ~ 08:45
     if 1 <= wd <= 4 and 50030 < hhmmss < 84500:
         return "1", "盤間休市", False
 
-    # 週末或週一清晨休市，預設顯示最後一盤(夜盤)收盤資訊
     return "1", "休市", False
 
 
+def is_day_session_now(now_dt: datetime.datetime) -> bool:
+    wd = now_dt.weekday()
+    hhmmss = now_dt.hour * 10000 + now_dt.minute * 100 + now_dt.second
+    return (0 <= wd <= 4) and (84500 <= hhmmss <= 134530)
+
+
 def calc_intraday_bar_time(trade_dt: datetime.datetime, tf: str) -> int:
-    """
-    計算分 K 歸屬之時間戳（對齊 Yahoo WTX& K 棒結束時間規則）
-    """
     ts = int(trade_dt.timestamp())
     hhmmss = trade_dt.hour * 10000 + trade_dt.minute * 100 + trade_dt.second
 
@@ -119,7 +138,6 @@ def calc_intraday_bar_time(trade_dt: datetime.datetime, tf: str) -> int:
         return (ts // 300 + 1) * 300
 
     if tf == "60m":
-        # 日盤最後一小時為 13:00 ~ 13:45，結束時間固定對齊 13:45
         if 130000 <= hhmmss <= 134530:
             end_dt = trade_dt.replace(hour=13, minute=45, second=0, microsecond=0)
             return int(end_dt.timestamp())
@@ -130,14 +148,11 @@ def calc_intraday_bar_time(trade_dt: datetime.datetime, tf: str) -> int:
     raise ValueError(f"Unsupported intraday timeframe: {tf}")
 
 
-def calc_trading_day_str(trade_dt: datetime.datetime) -> str:
-    """
-    計算全盤日 K 歸屬營業日 (YYYY-MM-DD)：15:00 開盤之夜盤歸屬次一營業日。
-    """
+def calc_trading_day_str(trade_dt: datetime.datetime, include_night: bool = True) -> str:
     d = trade_dt.date()
-    if trade_dt.hour >= 15:
+    if include_night and trade_dt.hour >= 15:
         d = d + datetime.timedelta(days=1)
-    while d.weekday() >= 5:  # 跳過週六(5)、週日(6)
+    while d.weekday() >= 5:
         d = d + datetime.timedelta(days=1)
     return d.strftime("%Y-%m-%d")
 
@@ -173,7 +188,6 @@ async def fetch_yahoo_kbars(client: httpx.AsyncClient, period: str, is_daily: bo
             if is_daily
             else int(ts)
         )
-        # Yahoo WTX& 成交量單位為「千口」，乘以 1000 還原為實際「口數」以與期交所即時口數一致
         by_time[key] = {
             "time": key,
             "open": float(o),
@@ -187,10 +201,7 @@ async def fetch_yahoo_kbars(client: httpx.AsyncClient, period: str, is_daily: bo
 
 
 async def fetch_cnyes_daily(client: httpx.AsyncClient, days: int = 730) -> list[dict[str, Any]]:
-    """
-    抓取近 2 年（約 500 根）全盤日 K，供第二階段大波段波浪定位使用。
-    注意鉅亨網參數順序：from 為較新時間戳、to 為較舊時間戳。
-    """
+    """抓取台指近全（日＋夜全盤）近 2 年日 K。"""
     now_ts = int(datetime.datetime.now(tz=TW_TZ).timestamp()) + 86400 * 5
     old_ts = now_ts - 86400 * days
     url = CNYES_HISTORY_URL.format(now_ts=now_ts, old_ts=old_ts)
@@ -221,10 +232,55 @@ async def fetch_cnyes_daily(client: httpx.AsyncClient, days: int = 730) -> list[
     return [by_day[k] for k in sorted(by_day.keys())]
 
 
+async def fetch_finmind_day_only_daily(client: httpx.AsyncClient, days: int = 730) -> list[dict[str, Any]]:
+    """
+    抓取台指近（純日盤 08:45~13:45，trading_session == 'position'）近 2 年官方日 K，
+    完整保留每日 08:45 跳空開盤缺口與純日盤高低收量。
+    """
+    start_date = (datetime.datetime.now(tz=TW_TZ).date() - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    resp = await client.get(
+        FINMIND_DAILY_URL,
+        params={"dataset": "TaiwanFuturesDaily", "data_id": "TX", "start_date": start_date},
+        headers=HTTP_HEADERS,
+        timeout=12.0,
+    )
+    resp.raise_for_status()
+    rows = (resp.json() or {}).get("data") or []
+
+    by_date: dict[str, tuple[str, dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("trading_session") != "position":
+            continue
+        cd = str(row.get("contract_date", "")).strip()
+        # 僅取單一月份合約 (如 '202612')，排除跨月價差單 ('202612/202701') 與無成交列
+        if len(cd) != 6 or not cd.isdigit():
+            continue
+        c_val = _safe_float(row.get("close"))
+        o_val = _safe_float(row.get("open"))
+        if c_val <= 0 or o_val <= 0:
+            continue
+
+        d_str = str(row.get("date", "")).strip()
+        if not d_str:
+            continue
+        # 同一交易日取合約月份最小者即為近月 (台指近)
+        if d_str not in by_date or cd < by_date[d_str][0]:
+            by_date[d_str] = (
+                cd,
+                {
+                    "time": d_str,
+                    "open": o_val,
+                    "high": _safe_float(row.get("max"), c_val),
+                    "low": _safe_float(row.get("min"), c_val),
+                    "close": c_val,
+                    "volume": _safe_int(row.get("volume")),
+                },
+            )
+
+    return [by_date[k][1] for k in sorted(by_date.keys())]
+
+
 def merge_history_bars(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    合併背景同步之歷史 K 棒，保留最右側已由期交所即時 Tick 更新的最新價格與高低點，避免畫面回跳。
-    """
     if not incoming:
         return existing
     if not existing:
@@ -254,47 +310,46 @@ async def sync_all_history(client: httpx.AsyncClient, initial: bool = False) -> 
         fetch_yahoo_kbars(client, "5m", is_daily=False),
         fetch_yahoo_kbars(client, "60m", is_daily=False),
         fetch_cnyes_daily(client, days=730),
+        fetch_finmind_day_only_daily(client, days=730),
     ]
-    res_5m, res_60m, res_1d = await asyncio.gather(*tasks, return_exceptions=True)
+    res_5m, res_60m, res_full_1d, res_day_1d = await asyncio.gather(*tasks, return_exceptions=True)
 
     if isinstance(res_5m, list) and res_5m:
-        state.candles["5m"] = res_5m if initial else merge_history_bars(state.candles["5m"], res_5m)
+        state.candles["full"]["5m"] = res_5m if initial else merge_history_bars(state.candles["full"]["5m"], res_5m)
+        day_5m = filter_day_session_bars(res_5m)
+        if day_5m:
+            state.candles["day"]["5m"] = day_5m if initial else merge_history_bars(state.candles["day"]["5m"], day_5m)
     elif isinstance(res_5m, Exception):
         logger.warning("Failed to sync 5m kbars: %s", res_5m)
 
     if isinstance(res_60m, list) and res_60m:
-        state.candles["60m"] = res_60m if initial else merge_history_bars(state.candles["60m"], res_60m)
+        state.candles["full"]["60m"] = res_60m if initial else merge_history_bars(state.candles["full"]["60m"], res_60m)
+        day_60m = filter_day_session_bars(res_60m)
+        if day_60m:
+            state.candles["day"]["60m"] = day_60m if initial else merge_history_bars(state.candles["day"]["60m"], day_60m)
     elif isinstance(res_60m, Exception):
         logger.warning("Failed to sync 60m kbars: %s", res_60m)
 
-    if isinstance(res_1d, list) and res_1d:
-        state.candles["1d"] = res_1d if initial else merge_history_bars(state.candles["1d"], res_1d)
+    if isinstance(res_full_1d, list) and res_full_1d:
+        state.candles["full"]["1d"] = (
+            res_full_1d if initial else merge_history_bars(state.candles["full"]["1d"], res_full_1d)
+        )
     else:
-        # 備援：若鉅亨網日 K 異常，自動改抓 Yahoo 日 K
         try:
             fallback_1d = await fetch_yahoo_kbars(client, "d", is_daily=True)
             if fallback_1d:
-                state.candles["1d"] = fallback_1d if initial else merge_history_bars(state.candles["1d"], fallback_1d)
+                state.candles["full"]["1d"] = (
+                    fallback_1d if initial else merge_history_bars(state.candles["full"]["1d"], fallback_1d)
+                )
         except Exception as exc:
-            logger.warning("Failed to sync fallback 1d kbars: %s", exc)
+            logger.warning("Failed to sync fallback full 1d kbars: %s", exc)
 
-    # 若尚未取得期交所即時報價，先以最新 5m K 棒填補初始價格顯示
-    if state.quote["price"] == 0.0 and state.candles["5m"]:
-        last_bar = state.candles["5m"][-1]
-        prev_close = state.candles["1d"][-2]["close"] if len(state.candles["1d"]) >= 2 else last_bar["open"]
-        diff = round(last_bar["close"] - prev_close, 2)
-        pct = round((diff / prev_close) * 100, 2) if prev_close else 0.0
-        state.quote.update(
-            {
-                "price": last_bar["close"],
-                "open": last_bar["open"],
-                "high": last_bar["high"],
-                "low": last_bar["low"],
-                "ref_price": prev_close,
-                "change": diff,
-                "pct": pct,
-            }
+    if isinstance(res_day_1d, list) and res_day_1d:
+        state.candles["day"]["1d"] = (
+            res_day_1d if initial else merge_history_bars(state.candles["day"]["1d"], res_day_1d)
         )
+    elif isinstance(res_day_1d, Exception):
+        logger.warning("Failed to sync FinMind day-only 1d kbars: %s", res_day_1d)
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -315,8 +370,8 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
-def update_live_candle(tf: str, bar_key: Any, price: float, vol_delta: int) -> dict[str, Any] | None:
-    bars = state.candles[tf]
+def update_live_candle(mode: str, tf: str, bar_key: Any, price: float, vol_delta: int) -> dict[str, Any] | None:
+    bars = state.candles[mode][tf]
     if not bars:
         new_bar = {
             "time": bar_key,
@@ -330,7 +385,6 @@ def update_live_candle(tf: str, bar_key: Any, price: float, vol_delta: int) -> d
         return new_bar
 
     last_bar = bars[-1]
-    # 若為日 K 且歷史端點已建立下一個營業日（例如遇連假歸屬更後面日期），直接更新最後一根
     if tf == "1d" and isinstance(last_bar["time"], str) and isinstance(bar_key, str) and last_bar["time"] >= bar_key:
         last_bar["close"] = price
         last_bar["high"] = max(last_bar["high"], price)
@@ -362,13 +416,7 @@ def update_live_candle(tf: str, bar_key: Any, price: float, vol_delta: int) -> d
     return last_bar
 
 
-async def poll_taifex_quote(client: httpx.AsyncClient) -> bool:
-    """
-    向期交所官方行情網讀取最新台指期近月成交價，若有更新回傳 True。
-    """
-    now_dt = datetime.datetime.now(tz=TW_TZ)
-    mtype, session_label, is_trading = detect_session(now_dt)
-
+async def _fetch_taifex_near_month(client: httpx.AsyncClient, mtype: str) -> dict[str, Any] | None:
     payload = {
         "MarketType": mtype,
         "SymbolType": "F",
@@ -388,38 +436,22 @@ async def poll_taifex_quote(client: httpx.AsyncClient) -> bool:
     )
     resp.raise_for_status()
     quote_list = (resp.json() or {}).get("RtData", {}).get("QuoteList") or []
-
-    # 挑選第一檔有效近月期貨合約（排除現貨列 TXF-S / TXF-P）
-    near_item: dict[str, Any] | None = None
     for item in quote_list:
         sym_id = str(item.get("SymbolID", ""))
         if sym_id.endswith("-S") or sym_id.endswith("-P"):
             continue
         if _safe_float(item.get("CLastPrice")) > 0:
-            near_item = item
-            break
+            return item
+    return None
 
-    # 若夜盤剛開盤尚未成交，退回讀取日盤收盤資訊顯示於頂部列
-    if near_item is None and mtype == "1":
-        payload["MarketType"] = "0"
-        resp0 = await client.post(
-            TAIFEX_QUOTE_URL,
-            content=json.dumps(payload),
-            headers={**HTTP_HEADERS, "Content-Type": "application/json"},
-            timeout=6.0,
-        )
-        for item in (resp0.json() or {}).get("RtData", {}).get("QuoteList") or []:
-            sym_id = str(item.get("SymbolID", ""))
-            if not (sym_id.endswith("-S") or sym_id.endswith("-P")) and _safe_float(item.get("CLastPrice")) > 0:
-                near_item = item
-                is_trading = False
-                break
 
-    if near_item is None:
-        state.quote["session"] = session_label
-        state.quote["is_trading"] = is_trading
-        return False
-
+def _parse_taifex_quote_dict(
+    near_item: dict[str, Any],
+    symbol_name: str,
+    session_label: str,
+    is_trading: bool,
+    now_dt: datetime.datetime,
+) -> tuple[dict[str, Any], datetime.datetime]:
     price = _safe_float(near_item.get("CLastPrice"))
     ref_price = _safe_float(near_item.get("CRefPrice"), price)
     diff = _safe_float(near_item.get("CDiff"), round(price - ref_price, 2))
@@ -430,8 +462,100 @@ async def poll_taifex_quote(client: httpx.AsyncClient) -> bool:
     total_vol = _safe_int(near_item.get("CTotalVolume"))
     ctime = str(near_item.get("CTime", "")).zfill(6)
     cdate = str(near_item.get("CDate", ""))
+    time_fmt = f"{ctime[0:2]}:{ctime[2:4]}:{ctime[4:6]}" if len(ctime) >= 6 else now_dt.strftime("%H:%M:%S")
 
-    # 計算本次單量差值（換盤或首次啟動時歸零基準，避免把整日累積總量灌入單根分 K）
+    trade_dt = now_dt
+    if len(cdate) == 8 and len(ctime) >= 6:
+        try:
+            trade_dt = datetime.datetime(
+                int(cdate[0:4]),
+                int(cdate[4:6]),
+                int(cdate[6:8]),
+                int(ctime[0:2]),
+                int(ctime[2:4]),
+                int(ctime[4:6]),
+                tzinfo=TW_TZ,
+            )
+        except ValueError:
+            trade_dt = now_dt
+
+    q_dict = {
+        "symbol": symbol_name,
+        "contract": str(near_item.get("DispCName", "")).strip(),
+        "price": price,
+        "change": diff,
+        "pct": pct,
+        "open": _safe_float(near_item.get("COpenPrice"), price),
+        "high": _safe_float(near_item.get("CHighPrice"), price),
+        "low": _safe_float(near_item.get("CLowPrice"), price),
+        "ref_price": ref_price,
+        "volume": total_vol,
+        "session": session_label,
+        "is_trading": is_trading,
+        "updated_at": time_fmt,
+    }
+    return q_dict, trade_dt
+
+
+async def poll_day_closing_quote(client: httpx.AsyncClient) -> None:
+    """於非日盤時段更新一次純日盤 (MarketType='0') 收盤報價列。"""
+    now_dt = datetime.datetime.now(tz=TW_TZ)
+    if is_day_session_now(now_dt):
+        return
+    try:
+        day_item = await _fetch_taifex_near_month(client, "0")
+        if day_item is not None:
+            q_day, _ = _parse_taifex_quote_dict(day_item, "台指近", "日盤已收盤", False, now_dt)
+            state.quotes["day"].update(q_day)
+        elif state.candles["day"]["1d"]:
+            last_1d = state.candles["day"]["1d"][-1]
+            prev_1d = state.candles["day"]["1d"][-2] if len(state.candles["day"]["1d"]) >= 2 else last_1d
+            diff = round(last_1d["close"] - prev_1d["close"], 2)
+            pct = round((diff / prev_1d["close"]) * 100, 2) if prev_1d["close"] else 0.0
+            state.quotes["day"].update(
+                {
+                    "symbol": "台指近",
+                    "contract": "近月日盤",
+                    "price": last_1d["close"],
+                    "change": diff,
+                    "pct": pct,
+                    "open": last_1d["open"],
+                    "high": last_1d["high"],
+                    "low": last_1d["low"],
+                    "ref_price": prev_1d["close"],
+                    "volume": last_1d["volume"],
+                    "session": "日盤已收盤",
+                    "is_trading": False,
+                    "updated_at": "13:45:00",
+                }
+            )
+    except Exception as exc:
+        logger.debug("Day closing quote poll error: %s", exc)
+
+
+async def poll_taifex_quote(client: httpx.AsyncClient) -> bool:
+    """
+    向期交所官方行情網讀取最新近月成交價：
+    - 日盤時段 (08:45~13:45)：同時更新「台指近全 (full)」與「台指近 (day)」！
+    - 夜盤時段 (15:00~05:00)：僅更新「台指近全 (full)」，「台指近 (day)」維持日盤收盤不動！
+    """
+    now_dt = datetime.datetime.now(tz=TW_TZ)
+    mtype, session_label, is_trading = detect_session(now_dt)
+
+    near_item = await _fetch_taifex_near_month(client, mtype)
+    if near_item is None and mtype == "1":
+        near_item = await _fetch_taifex_near_month(client, "0")
+        is_trading = False
+
+    if near_item is None:
+        state.quotes["full"]["session"] = session_label
+        state.quotes["full"]["is_trading"] = is_trading
+        return False
+
+    q_full, trade_dt = _parse_taifex_quote_dict(near_item, "台指近全", session_label, is_trading, now_dt)
+    total_vol = q_full["volume"]
+    price = q_full["price"]
+
     if state.last_market_type != mtype or state.last_total_volume is None or total_vol < state.last_total_volume:
         vol_delta = 0
     else:
@@ -439,65 +563,65 @@ async def poll_taifex_quote(client: httpx.AsyncClient) -> bool:
     state.last_market_type = mtype
     state.last_total_volume = total_vol
 
-    time_fmt = f"{ctime[0:2]}:{ctime[2:4]}:{ctime[4:6]}" if len(ctime) >= 6 else now_dt.strftime("%H:%M:%S")
-
-    prev_sig = (state.quote["price"], state.quote["volume"], state.quote["session"])
-    state.quote.update(
-        {
-            "symbol": "台指近全",
-            "contract": str(near_item.get("DispCName", "")).strip(),
-            "price": price,
-            "change": diff,
-            "pct": pct,
-            "open": _safe_float(near_item.get("COpenPrice"), price),
-            "high": _safe_float(near_item.get("CHighPrice"), price),
-            "low": _safe_float(near_item.get("CLowPrice"), price),
-            "ref_price": ref_price,
-            "volume": total_vol,
-            "session": session_label,
-            "is_trading": is_trading,
-            "updated_at": time_fmt,
-        }
+    prev_sig = (
+        state.quotes["full"]["price"],
+        state.quotes["full"]["volume"],
+        state.quotes["full"]["session"],
     )
+    state.quotes["full"].update(q_full)
 
-    # 僅在盤中交易時段將最新 Tick 推進三週期最右側 K 棒
     if is_trading and price > 0:
-        trade_dt = now_dt
-        if len(cdate) == 8 and len(ctime) >= 6:
-            try:
-                trade_dt = datetime.datetime(
-                    int(cdate[0:4]),
-                    int(cdate[4:6]),
-                    int(cdate[6:8]),
-                    int(ctime[0:2]),
-                    int(ctime[2:4]),
-                    int(ctime[4:6]),
-                    tzinfo=TW_TZ,
-                )
-            except ValueError:
-                trade_dt = now_dt
+        t5 = calc_intraday_bar_time(trade_dt, "5m")
+        t60 = calc_intraday_bar_time(trade_dt, "60m")
+        update_live_candle("full", "5m", t5, price, vol_delta)
+        update_live_candle("full", "60m", t60, price, vol_delta)
+        update_live_candle("full", "1d", calc_trading_day_str(trade_dt, include_night=True), price, vol_delta)
 
-        update_live_candle("5m", calc_intraday_bar_time(trade_dt, "5m"), price, vol_delta)
-        update_live_candle("60m", calc_intraday_bar_time(trade_dt, "60m"), price, vol_delta)
-        update_live_candle("1d", calc_trading_day_str(trade_dt), price, vol_delta)
+        # 若正處於日盤一般交易時段 (MarketType == "0")，同步推進「台指近 (純日盤)」
+        if mtype == "0":
+            q_day = {**q_full, "symbol": "台指近"}
+            state.quotes["day"].update(q_day)
+            if state.last_day_total_volume is None or total_vol < state.last_day_total_volume:
+                day_vol_delta = 0
+            else:
+                day_vol_delta = total_vol - state.last_day_total_volume
+            state.last_day_total_volume = total_vol
 
-    new_sig = (state.quote["price"], state.quote["volume"], state.quote["session"])
+            update_live_candle("day", "5m", t5, price, day_vol_delta)
+            update_live_candle("day", "60m", t60, price, day_vol_delta)
+            update_live_candle("day", "1d", calc_trading_day_str(trade_dt, include_night=False), price, day_vol_delta)
+
+    new_sig = (
+        state.quotes["full"]["price"],
+        state.quotes["full"]["volume"],
+        state.quotes["full"]["session"],
+    )
     return new_sig != prev_sig
+
+
+def _build_ws_payload() -> dict[str, Any]:
+    modes_payload: dict[str, Any] = {}
+    for m in ("full", "day"):
+        modes_payload[m] = {
+            "quote": state.quotes[m],
+            "bars": {
+                tf: (state.candles[m][tf][-1] if state.candles[m][tf] else None)
+                for tf in ("5m", "60m", "1d")
+            },
+            "wave_by_tf": wave_analyzer.analyze_all_timeframes(state.candles[m], state.quotes[m]["price"]),
+        }
+    return {
+        "type": "tick",
+        "modes": modes_payload,
+        # 向下相容舊欄位 (預設 full)
+        **modes_payload["full"],
+    }
 
 
 async def broadcast_live_update() -> None:
     if not state.clients:
         return
-    wave_by_tf = wave_analyzer.analyze_all_timeframes(state.candles, state.quote["price"])
-    msg = {
-        "type": "tick",
-        "quote": state.quote,
-        "bars": {
-            tf: (state.candles[tf][-1] if state.candles[tf] else None)
-            for tf in ("5m", "60m", "1d")
-        },
-        "wave_by_tf": wave_by_tf,
-    }
+    msg = _build_ws_payload()
     dead: list[WebSocket] = []
     for ws in list(state.clients):
         try:
@@ -513,13 +637,17 @@ async def background_worker() -> None:
         try:
             await sync_all_history(client, initial=True)
             await poll_taifex_quote(client)
+            await poll_day_closing_quote(client)
             logger.info(
-                "Initial load complete: 5m=%d, 60m=%d, 1d=%d, price=%s (%s)",
-                len(state.candles["5m"]),
-                len(state.candles["60m"]),
-                len(state.candles["1d"]),
-                state.quote["price"],
-                state.quote["session"],
+                "Initial load complete: full(5m=%d,60m=%d,1d=%d price=%s) | day(5m=%d,60m=%d,1d=%d price=%s)",
+                len(state.candles["full"]["5m"]),
+                len(state.candles["full"]["60m"]),
+                len(state.candles["full"]["1d"]),
+                state.quotes["full"]["price"],
+                len(state.candles["day"]["5m"]),
+                len(state.candles["day"]["60m"]),
+                len(state.candles["day"]["1d"]),
+                state.quotes["day"]["price"],
             )
         except Exception as exc:
             logger.error("Initial load error: %s", exc)
@@ -543,6 +671,7 @@ async def background_worker() -> None:
                 last_hist_sync = now_loop
                 try:
                     await sync_all_history(client, initial=False)
+                    await poll_day_closing_quote(client)
                 except Exception as exc:
                     logger.debug("History sync error: %s", exc)
 
@@ -558,7 +687,7 @@ async def lifespan(_app: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="台指近全 極簡即時看盤", lifespan=lifespan)
+app = FastAPI(title="台指近全 / 台指近 極簡即時看盤", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -575,13 +704,17 @@ async def index() -> FileResponse:
 
 
 @app.get("/api/kbars")
-async def api_kbars(tf: str = Query("5m", pattern="^(5m|60m|1d)$")) -> JSONResponse:
+async def api_kbars(
+    tf: str = Query("5m", pattern="^(5m|60m|1d)$"),
+    mode: str = Query("full", pattern="^(full|day)$"),
+) -> JSONResponse:
     return JSONResponse(
         {
+            "mode": mode,
             "tf": tf,
-            "quote": state.quote,
-            "candles": state.candles[tf],
-            "wave_overlays": get_wave_overlays(tf),
+            "quote": state.quotes[mode],
+            "candles": state.candles[mode][tf],
+            "wave_overlays": get_wave_overlays(mode, tf),
         }
     )
 
@@ -591,19 +724,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     await ws.accept()
     state.clients.add(ws)
     try:
-        # 連線建立立即推送一次最新報價、各週期當根 K 棒與波浪定位狀態
-        wave_by_tf = wave_analyzer.analyze_all_timeframes(state.candles, state.quote["price"])
-        await ws.send_json(
-            {
-                "type": "tick",
-                "quote": state.quote,
-                "bars": {
-                    tf: (state.candles[tf][-1] if state.candles[tf] else None)
-                    for tf in ("5m", "60m", "1d")
-                },
-                "wave_by_tf": wave_by_tf,
-            }
-        )
+        await ws.send_json(_build_ws_payload())
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

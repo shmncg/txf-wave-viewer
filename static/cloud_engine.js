@@ -815,7 +815,10 @@
 
   async function loadSeedBaseline() {
     try {
-      const resp = await fetch('./seed_history.json', { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
+      const resp = await fetch(`./seed_history.json?v=${Math.floor(Date.now() / 60000)}`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(10000),
+      });
       if (!resp.ok) return;
       const seed = await resp.json();
       if (seed && seed.modes) {

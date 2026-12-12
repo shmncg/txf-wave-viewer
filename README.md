@@ -8,6 +8,19 @@
 
 ## 功能特色
 
+### 歷史回放與比較
+
+1. 按 **回放**，在圖上點選 K 棒，或輸入台北日期時間再按 **開始回放**。輸入 10:02 會取截至 10:00 已收的 5 分 K。
+2. 按 ◀／▶ 或鍵盤左右鍵逐根移動，也能拖曳時間軸、播放或暫停。1× 每秒一根。切到 60 分 K、日 K 仍每次走一根 5 分 K，未收的大週期棒只累計到回放時點。休市及缺棒會跳到下一筆可用資料。
+3. 按 **比較** 才揭露後續行情。預設比到當交易日最後一根可用棒，若已在末端則和前一根比。可自選另一時點，並列浪位變化和標準粒度進場訊號。點報告的時間可跳轉，按 **匯出紀錄** 下載 JSON。
+4. 按 **回即時** 恢復看盤。
+
+例如選「台指近／5 分 K／標準」，比較 2026-12-11 10:00 與 13:45，可查到 09:55 的第 5 浪如何延伸、10:00 的 A 浪何時撤銷。詳見[第三階段規格](./STAGE3_SPEC.md)。
+
+回放使用固定歷史檔，以目前引擎重算。範圍取決於已保存的 5 分 K，無法還原單根內逐筆走勢或舊版畫面。直接開啟本機 HTML 時請先啟動本機伺服器。
+
+### 即時看盤
+
 - **免金鑰雙公開資料源**：
   - 歷史 K 線底圖整合 Yahoo 奇摩股市（`WTX&` 全盤連續 `5分K` / `60分K`）與鉅亨網（`TWF:TXF:FUTURES` 近兩年全盤 `日K`）。
   - 盤中每 1.5 秒同步臺灣期貨交易所（TAIFEX）官方行情，透過 WebSocket 驅動最右側 K 棒即時跳動伸縮。
@@ -46,7 +59,14 @@ pip install -r requirements.txt
 ├── app.py                # FastAPI 後端：三週期歷史載入、期交所即時輪詢合 K、WebSocket 推播
 ├── wave_analyzer.py      # 波浪理論引擎：ATR 動態 ZigZag、1-5/ABC 數浪、Step 1~3 進場順序狀態機
 ├── static/
-│   └── index.html        # 單頁看盤前端（TradingView Lightweight Charts）
+│   ├── index.html        # 單頁看盤前端（TradingView Lightweight Charts）
+│   ├── cloud_engine.js   # 瀏覽器行情與波浪引擎
+│   ├── replay.js         # 歷史時點、跨週期合棒及變更紀錄
+│   ├── replay_ui.js      # 回放控制與比較報告
+│   ├── replay.css        # 回放介面
+│   └── seed_history.json # 歷史資料
+├── tests/                # node --test tests/replay.test.js（Node 20+ 與 Python 3.10+）
+├── STAGE3_SPEC.md        # 歷史回放與波浪判斷驗證
 ├── start.bat             # Windows 一鍵啟動腳本
 ├── requirements.txt      # Python 套件清單 (fastapi, uvicorn, httpx)
 ├── SPEC.md               # 第一階段需求與架構規格書

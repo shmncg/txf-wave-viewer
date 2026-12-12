@@ -1,6 +1,6 @@
 # HANDOFF.md — Gemini ↔ Codex 雙 AI 即時交接狀態本
 
-> **最後更新時間**：2026-12-12 11:13 (UTC+8)
+> **最後更新時間**：2026-12-12 11:36 (UTC+8)
 >
 > **最後經手 Agent**：Codex
 >
@@ -15,6 +15,7 @@
 
 | 階段／功能模組 | 狀態 | 核心檔案 | 備註 |
 | :--- | :---: | :--- | :--- |
+| **第三階段：歷史回放與波浪判斷驗證** | ✅ 第一版 | [STAGE3_SPEC.md](./STAGE3_SPEC.md)、[操作說明](./README.md#歷史回放與比較) | 兩市場共用固定 5 分 K 步進，按比較才揭露後續浪位與訊號。 |
 | **第一階段：極簡即時看盤** | ✅ 完成 | [SPEC.md](./SPEC.md), [EXECUTION.md](./EXECUTION.md), [app.py](./app.py), [static/index.html](./static/index.html) | 紅漲綠跌、5分/60分/日K 切換、`MA5/MA20`、成交量、期交所每秒半即時 WebSocket 推播、支援 `start.bat` 一鍵啟動與 `file://` 直開自動連本機後端。 |
 | **第二階段：ATR 波浪＋進場順序** | ✅ 完成 | [STAGE2_SPEC.md](./STAGE2_SPEC.md), [STAGE2_EXECUTION.md](./STAGE2_EXECUTION.md), [wave_analyzer.py](./wave_analyzer.py) | 透過 `/grill-me` 對焦定案：`日K` 不鎖方向、`60分K` 抓三大轉折區（2浪尾/B浪尾/C浪尾）、`5分K` 抓小 1-2-3 突破、`Step 1➔2➔3` 狀態列、僅標 `待突破/觸發` 與 `失效防守` 兩線、`[波浪]` 開關。 |
 | **雲端無伺服器看盤網址** | ✅ 完成 | [static/cloud_engine.js](./static/cloud_engine.js), [.github/workflows/pages.yml](./.github/workflows/pages.yml) | 不開電腦也能看盤。每 2.5 秒向鉅亨網 CORS 端點拉取即時分 K 與報價，於瀏覽器執行完整波浪計算。 |
@@ -43,14 +44,19 @@
 ---
 
 ## 4. 可延伸的下一步方向（待使用者決定）
-- **優先方向**：[第三階段規格草案](./STAGE3_SPEC.md) 已記錄歷史時點回放與波浪判斷驗證需求，尚未實作。先確保回放不使用未來資料，再追蹤浪位改判。未來走勢推演為選配。
+- **後續方向**：依 [第三階段第 5 節](./STAGE3_SPEC.md) 考慮固定觀察窗的重繪率與進場成效統計。需要查證舊版實際畫面時另存即時快照，走勢推演仍是選配。
 - 若使用者後續想為「`5分K` 精細子浪」或「奔跑型 ABC」加入音效／瀏覽器桌面推播通知（Step 3 觸發時提醒）。
 - 若使用者想調整 `標準` / `精細` 的 ATR 倍數靈敏度。
-- 若未來有串接券商 API（如永豐 Shioaji）自動下單或歷史回測的需求，可開第三階段規格 `STAGE3_SPEC.md`。
 
 ---
 
 ## 5. 交接紀錄 Log（最新在最上）
+
+### [2026-12-12 11:36] Codex ➔ Gemini / Codex 第三階段第一版
+- **變更**：`static/index.html`、`static/replay.js`、`static/replay_ui.js`、`static/replay.css` 加入時點回放、逐根比較及 JSON 匯出。`wave_analyzer.py` 與 `static/cloud_engine.js` 同步增加轉折狀態及確認棒，保留原有數浪和 Step 門檻。網頁引擎版號 `20261212b`。同步 README、STAGE3_SPEC、HANDOFF。
+- **使用者選擇**：每次固定走一根 5 分 K。預設只看回放當時資訊，按比較才顯示後續變動，並列浪位和進場訊號。支援點圖及輸入時間。
+- **驗證**：`node --test tests/replay.test.js` 7 項通過。固定案例 `tests/day-20261210-11.json` 取自資料版本 d045d4e。另比對 12/11 日盤 60 個時點，兩市場三週期雙粒度的轉折、標記、浪名及進場方案皆一致。無頭 Chromium 通過本機 FastAPI 與靜態版（模擬報價）測試，涵蓋點圖、播放、倒退、跨盤、比較、匯出、回即時及手機排版檢查。
+- **限制**：回放只讀固定歷史檔，建構當下未收大週期棒，時間以台北為準。未記錄逐筆訊號或舊版本畫面。後續可補特殊休市日曆及區間統計。
 
 ### [2026-12-12 11:13] Codex ➔ Gemini / Codex 第三階段需求紀錄
 - **文件**：新增 [STAGE3_SPEC.md](./STAGE3_SPEC.md)，更新本交接檔。只記錄需求及驗證基準，未修改網站或波浪引擎。

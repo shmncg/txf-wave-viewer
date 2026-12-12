@@ -115,6 +115,7 @@ def extract_swings(
                         "value": cand_l,
                         "kind": "L",
                         "confirmed": True,
+                        "confirmed_at": None if bars[i].get("partial") else bars[i]["time"],
                         "atr": atrs[cand_l_idx],
                     }
                 )
@@ -129,6 +130,7 @@ def extract_swings(
                         "value": cand_h,
                         "kind": "H",
                         "confirmed": True,
+                        "confirmed_at": None if bars[i].get("partial") else bars[i]["time"],
                         "atr": atrs[cand_h_idx],
                     }
                 )
@@ -148,6 +150,7 @@ def extract_swings(
                         "value": cand_h,
                         "kind": "H",
                         "confirmed": True,
+                        "confirmed_at": None if bars[i].get("partial") else bars[i]["time"],
                         "atr": atrs[cand_h_idx],
                     }
                 )
@@ -167,6 +170,7 @@ def extract_swings(
                         "value": cand_l,
                         "kind": "L",
                         "confirmed": True,
+                        "confirmed_at": None if bars[i].get("partial") else bars[i]["time"],
                         "atr": atrs[cand_l_idx],
                     }
                 )
@@ -1048,6 +1052,19 @@ def _build_chart_overlays_for_tf(
     return confirmed_line, developing_line, markers
 
 
+def _recent_turns(pivots: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """保留原折線定義，另標示末端門檻或未收棒造成的暫時確認。"""
+    return [
+        {
+            "time": p["time"], "value": p["value"], "kind": p["kind"],
+            "confirmed_at": p.get("confirmed_at"),
+            "state": ("developing" if not p["confirmed"] else
+                      "tentative" if p.get("confirmed_at") is None else "confirmed"),
+        }
+        for p in pivots[-limit:]
+    ]
+
+
 def analyze_all_timeframes(
     candles_by_tf: dict[str, list[dict[str, Any]]],
     live_price: float,
@@ -1121,6 +1138,7 @@ def analyze_all_timeframes(
         c_fine, d_fine, m_fine = _build_chart_overlays_for_tf(pivs_fine[tf], info_fine[tf], "fine")
 
         std_pack = {
+            "turns": _recent_turns(pivs_std[tf], 16),
             "confirmed_line": c_std,
             "developing_line": d_std,
             "markers": m_std,
@@ -1130,6 +1148,7 @@ def analyze_all_timeframes(
             "entry_plan": entry_plan,
         }
         fine_pack = {
+            "turns": _recent_turns(pivs_fine[tf], 32),
             "confirmed_line": c_fine,
             "developing_line": d_fine,
             "markers": m_fine,

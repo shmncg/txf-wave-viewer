@@ -95,8 +95,7 @@
     return (Math.floor(startTs / 3600) + 1) * 3600;
   }
 
-  function calcTradingDayStrNow(includeNight = true) {
-    let ts = Math.floor(Date.now() / 1000);
+  function tradingDay(ts, includeNight = true) {
     let p = twPartsFromEpoch(ts);
     if (includeNight && p.hour >= 15) {
       ts += 86400;
@@ -107,6 +106,10 @@
       p = twPartsFromEpoch(ts);
     }
     return formatTwDate(ts);
+  }
+
+  function calcTradingDayStrNow(includeNight = true) {
+    return tradingDay(Math.floor(Date.now() / 1000), includeNight);
   }
 
   function mergeBarsByTime(baseBars, incomingBars) {
@@ -190,22 +193,22 @@
         if (h >= ch) { ch = h; chIdx = i; }
         if (l <= cl) { cl = l; clIdx = i; }
         if (h - cl >= thresh && i > clIdx) {
-          pivots.push({ idx: clIdx, time: bars[clIdx].time, value: cl, kind: 'L', confirmed: true, atr: atrs[clIdx] });
+          pivots.push({ idx: clIdx, time: bars[clIdx].time, value: cl, kind: 'L', confirmed: true, atr: atrs[clIdx], confirmed_at: bars[i].partial ? null : bars[i].time });
           dir = 1; ch = h; chIdx = i;
         } else if (ch - l >= thresh && i > chIdx) {
-          pivots.push({ idx: chIdx, time: bars[chIdx].time, value: ch, kind: 'H', confirmed: true, atr: atrs[chIdx] });
+          pivots.push({ idx: chIdx, time: bars[chIdx].time, value: ch, kind: 'H', confirmed: true, atr: atrs[chIdx], confirmed_at: bars[i].partial ? null : bars[i].time });
           dir = -1; cl = l; clIdx = i;
         }
       } else if (dir === 1) {
         if (h >= ch) { ch = h; chIdx = i; }
         else if (ch - l >= thresh && i > chIdx) {
-          pivots.push({ idx: chIdx, time: bars[chIdx].time, value: ch, kind: 'H', confirmed: true, atr: atrs[chIdx] });
+          pivots.push({ idx: chIdx, time: bars[chIdx].time, value: ch, kind: 'H', confirmed: true, atr: atrs[chIdx], confirmed_at: bars[i].partial ? null : bars[i].time });
           dir = -1; cl = l; clIdx = i;
         }
       } else {
         if (l <= cl) { cl = l; clIdx = i; }
         else if (h - cl >= thresh && i > clIdx) {
-          pivots.push({ idx: clIdx, time: bars[clIdx].time, value: cl, kind: 'L', confirmed: true, atr: atrs[clIdx] });
+          pivots.push({ idx: clIdx, time: bars[clIdx].time, value: cl, kind: 'L', confirmed: true, atr: atrs[clIdx], confirmed_at: bars[i].partial ? null : bars[i].time });
           dir = 1; ch = h; chIdx = i;
         }
       }
@@ -808,7 +811,7 @@
   }
 
   function buildOverlays(pivots, info, granularity = 'standard') {
-    if (!pivots.length) return { confirmed_line: [], developing_line: [], markers: [] };
+    if (!pivots.length) return { confirmed_line: [], developing_line: [], markers: [], turns: [] };
     const maxPivots = granularity === 'fine' ? 32 : 16;
     const maxExtraSets = granularity === 'fine' ? 3 : 1;
     const recent = pivots.slice(-maxPivots);
@@ -843,7 +846,12 @@
         text: lbl,
       });
     }
-    return { confirmed_line, developing_line, markers };
+    // confirmed 保留原折線定義。末端較寬鬆的反向門檻及未收棒都只能暫時確認。
+    const turns = recent.map(({ time, value, kind, confirmed, confirmed_at }) => ({
+      time, value, kind, confirmed_at: confirmed_at ?? null,
+      state: !confirmed ? 'developing' : confirmed_at == null ? 'tentative' : 'confirmed',
+    }));
+    return { confirmed_line, developing_line, markers, turns };
   }
 
   function analyzeAllTimeframes(candlesByTf, livePrice) {
@@ -1264,6 +1272,8 @@
   }
 
   window.CloudEngine = {
+    // 回放只使用無副作用的運算，不讀取即時行情狀態。
+    analysis: Object.freeze({ analyzeAllTimeframes, isDaySessionBar, calc60mEndTsFrom5mStart, tradingDay }),
     init: initCloudEngine,
     getPayload: getTimeframePayload,
     isActive: () => cloudState.initialized,

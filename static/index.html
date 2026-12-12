@@ -9,7 +9,10 @@
     src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"
     onerror="this.onerror=null;this.src='https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';"
   ></script>
-  <script src="./cloud_engine.js?v=20261212a"></script>
+  <script src="./cloud_engine.js?v=20261212b"></script>
+  <script src="./replay.js?v=20261212a"></script>
+  <script src="./replay_ui.js?v=20261212a"></script>
+  <link rel="stylesheet" href="./replay.css?v=20261212a">
   <style>
     :root {
       color-scheme: dark;
@@ -504,6 +507,11 @@
       </div>
 
       <div class="controls-group">
+        <button type="button" id="replay-toggle" aria-expanded="false" aria-controls="replay-bar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M3 4v6h6M3 10a9 9 0 1 1 1 7"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/>
+          </svg><span>回放</span>
+        </button>
         <button
           type="button"
           id="wave-toggle-btn"
@@ -529,6 +537,49 @@
     </header>
 
     <!-- 獨立查價與波浪進場順序橫條：置於 K 線畫布上方，絕不遮擋任何 K 棒與波浪線 -->
+    <section id="replay-bar" hidden aria-label="歷史回放">
+      <div class="rp-row">
+        <form id="rp-seek" class="rp-cluster">
+          <label for="rp-time">台北時間</label>
+          <input id="rp-time" type="datetime-local" required>
+          <button id="rp-go" class="rp-primary">開始回放</button>
+        </form>
+        <div id="rp-transport" class="rp-cluster" hidden>
+          <button id="rp-prev" title="上一根 5 分 K（←）" aria-label="上一根 5 分 K">◀</button>
+          <button id="rp-play" class="rp-primary" title="播放或暫停（空白鍵）">播放</button>
+          <button id="rp-next" title="下一根 5 分 K（→）" aria-label="下一根 5 分 K">▶</button>
+          <select id="rp-speed" aria-label="播放速度" title="1 倍速每秒播放一根 5 分 K">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="2">2×</option><option value="4">4×</option>
+          </select>
+          <span>每步 5 分</span>
+        </div>
+        <span id="rp-note" role="status"></span>
+        <button id="rp-compare" hidden>比較</button>
+      </div>
+      <div id="rp-position" hidden>
+        <strong id="rp-now"></strong>
+        <input id="rp-slider" type="range" min="0" step="1" aria-label="移動回放時點">
+        <span id="rp-turns"></span>
+      </div>
+    </section>
+
+    <dialog id="rp-review" aria-labelledby="rp-heading">
+      <header class="rp-row"><h2 id="rp-heading">波浪與進場比較</h2>
+        <span id="rp-context"></span>
+        <button id="rp-close" aria-label="關閉比較">關閉</button>
+      </header>
+      <form id="rp-end-form" class="rp-row">
+        <span id="rp-from"></span>
+        <label for="rp-end">比較至</label>
+        <input id="rp-end" type="datetime-local" required>
+        <button class="rp-primary">更新比較</button>
+        <button type="button" id="rp-download" disabled>匯出紀錄</button>
+      </form>
+      <p id="rp-result" role="status"></p>
+      <div id="rp-report"></div>
+    </dialog>
+
     <section class="subbar" aria-label="K線查價與波浪狀態列">
       <div class="ohlc-strip">
         <span id="lg-time" class="legend-time">----</span>
@@ -731,6 +782,7 @@
     }
 
     function updateLegendForTime(chartTime) {
+      if (typeof chartTime === 'object' && chartTime) chartTime = formatChartTime(chartTime);
       const bar = barMap.get(chartTime);
       if (!bar) return;
       const isUp = bar.close >= bar.open;
@@ -750,7 +802,8 @@
     }
 
     chart.subscribeCrosshairMove((param) => {
-      if (!param || !param.time || !barMap.has(param.time)) {
+      const time = param?.time && typeof param.time === 'object' ? formatChartTime(param.time) : param?.time;
+      if (!time || !barMap.has(time)) {
         isHoveringHistorical = false;
         if (rawBars.length > 0) {
           updateLegendForTime(toChartTime(rawBars.at(-1).time, currentTf));
@@ -758,8 +811,8 @@
         return;
       }
       const latestCt = rawBars.length > 0 ? toChartTime(rawBars.at(-1).time, currentTf) : null;
-      isHoveringHistorical = param.time !== latestCt;
-      updateLegendForTime(param.time);
+      isHoveringHistorical = time !== latestCt;
+      updateLegendForTime(time);
     });
 
     function clearActionPriceLines() {
@@ -945,6 +998,7 @@
         gBtn.classList.toggle('active', showWave && gBtn.dataset.gran === waveGranularity);
       });
       applyWaveOverlays(latestOverlays);
+      replay.updateTurns();
     }
 
     document.getElementById('wave-toggle-btn').addEventListener('click', () => {
@@ -980,7 +1034,7 @@
 
       priceEl.textContent = fmtNum(q.price);
       priceEl.className = `live-price ${dirClass}`;
-      changeEl.textContent = `${arrow}${fmtNum(Math.abs(q.change))} (${sign}${Number(q.pct).toFixed(2)}%)`;
+      changeEl.textContent = q.change == null ? '--' : `${arrow}${fmtNum(Math.abs(q.change))} (${sign}${Number(q.pct).toFixed(2)}%)`;
       changeEl.className = `live-change ${dirClass}`;
 
       if (lastDisplayedPrice !== null && q.price !== lastDisplayedPrice) {
@@ -1000,6 +1054,10 @@
       document.getElementById('stat-time').textContent = q.updated_at || '--:--:--';
 
       // 更新昨結參考平盤虛線（僅在參考價變動時重繪）
+      if (!q.ref_price && refPriceLine) {
+        candleSeries.removePriceLine(refPriceLine);
+        refPriceLine = lastRefPrice = null;
+      }
       if (q.ref_price > 0 && q.ref_price !== lastRefPrice) {
         if (refPriceLine) {
           candleSeries.removePriceLine(refPriceLine);
@@ -1016,7 +1074,37 @@
       }
     }
 
+    const replay = window.createReplayUI({
+      chart, formatChartTime, apiBase: API_BASE,
+      view: () => ({ mode: currentMode, tf: currentTf, gran: waveGranularity, showWave }),
+      refresh: (returningLive = false) => {
+        isHoveringHistorical = false;
+        lastDisplayedPrice = null;
+        if (returningLive) {
+          // 重連期間不可把歷史報價、訊號或 K 線誤當成最新資料。
+          document.getElementById('session-text').textContent = '等待即時報價';
+          for (const id of ['contract-tag', 'live-price', 'live-change', 'stat-open', 'stat-high', 'stat-low',
+                            'stat-vol', 'stat-time', 'lg-time', 'lg-open', 'lg-high', 'lg-low', 'lg-close',
+                            'lg-vol', 'lg-ma5', 'lg-ma20']) {
+            document.getElementById(id).textContent = '--';
+          }
+          rawBars = [];
+          barMap.clear();
+          ma5Map.clear();
+          ma20Map.clear();
+          if (refPriceLine) candleSeries.removePriceLine(refPriceLine);
+          refPriceLine = lastRefPrice = latestOverlays = null;
+          applyWaveOverlays(null);
+          for (const series of [candleSeries, ma5Series, ma20Series, volumeSeries]) series.setData([]);
+        }
+        loadTimeframe(currentTf);
+      },
+    });
+
+    let requestId = 0;
     async function loadTimeframe(tf, isBackgroundSync = false) {
+      if (isBackgroundSync && replay.busy()) return;
+      const id = ++requestId;
       const oldLen = rawBars.length;
       const prevRange = isBackgroundSync ? chart.timeScale().getVisibleLogicalRange() : null;
       const wasScrolledBack = Boolean(isBackgroundSync && prevRange && oldLen > 0 && prevRange.to < oldLen - 3);
@@ -1037,7 +1125,9 @@
       });
 
       let data = null;
-      if (useCloudMode && window.CloudEngine) {
+      if (replay.active()) {
+        data = replay.payload();
+      } else if (useCloudMode && window.CloudEngine) {
         if (!window.CloudEngine.isActive()) {
           await window.CloudEngine.init(handleLiveTickMessage);
         }
@@ -1052,6 +1142,7 @@
           if (!resp.ok) return;
           data = await resp.json();
         } catch (err) {
+          if (id !== requestId || replay.active()) return;
           if (window.CloudEngine) {
             useCloudMode = true;
             await window.CloudEngine.init(handleLiveTickMessage);
@@ -1063,7 +1154,7 @@
           }
         }
       }
-      if (!data || data.tf !== currentTf || (data.mode && data.mode !== currentMode)) return;
+      if (id !== requestId || !data || data.tf !== currentTf || (data.mode && data.mode !== currentMode)) return;
 
       rawBars = data.candles || [];
       barMap.clear();
@@ -1095,6 +1186,13 @@
         });
       }
 
+      if (!isBackgroundSync) {
+        isHoveringHistorical = false;
+        candleSeries.setMarkers([]);
+        waveConfirmedSeries.setData([]);
+        waveDevelopingSeries.setData([]);
+        latestOverlays = null;
+      }
       candleSeries.setData(candleData);
       volumeSeries.setData(volData);
 
@@ -1110,6 +1208,8 @@
 
       if (wasScrolledBack && prevRange) {
         chart.timeScale().setVisibleLogicalRange(prevRange);
+      } else if (replay.active()) {
+        chart.timeScale().scrollToPosition(7, false);
       } else {
         chart.timeScale().scrollToRealTime();
       }
@@ -1178,7 +1278,7 @@
     }
 
     function handleLiveTickMessage(msg) {
-      if (!msg) return;
+      if (!msg || replay.busy()) return;
       const payload =
         msg.modes && msg.modes[currentMode]
           ? msg.modes[currentMode]
@@ -1203,7 +1303,7 @@
       const ws = new WebSocket(`${WS_BASE}/ws`);
 
       ws.onopen = () => {
-        if (rawBars.length <= 1) {
+        if (!replay.busy() && rawBars.length <= 1) {
           loadTimeframe(currentTf).catch(() => {});
         }
       };
@@ -1225,7 +1325,9 @@
 
     function switchMode(mode) {
       if (mode === currentMode) return;
+      if (!replay.allowMode(mode)) return;
       currentMode = mode;
+      replay.prepareSelection();
       lastDisplayedPrice = null;
       lastRefPrice = null;
       document.title = `${mode === 'day' ? '台指近(日盤)' : '台指近全'} — 即時 K 線與波浪定位`;

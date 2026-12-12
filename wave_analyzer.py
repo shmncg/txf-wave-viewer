@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 ATR_MULTIPLIERS: dict[str, float] = {
@@ -316,7 +317,7 @@ def _match_abc_5pivots(sub5: list[dict[str, Any]]) -> dict[str, Any] | None:
                 "labels": {
                     pa["idx"]: "(A)",
                     pb["idx"]: "(B)過高",
-                    pc["idx"]: "(C)奔跑",
+                    pc["idx"]: "(C)候選" if pc.get("confirmed_at") is None else "(C)奔跑",
                 },
                 "label_styles": {
                     pa["idx"]: "running",
@@ -324,7 +325,7 @@ def _match_abc_5pivots(sub5: list[dict[str, Any]]) -> dict[str, Any] | None:
                     pc["idx"]: "running",
                 },
                 "wave_dir": "UP",
-                "wave_name": "🔥 多方奔跑型ABC (C)浪尾(強勢擬多)",
+                "wave_name": "疑似多方奔跑型 ABC・C 浪下跌",
                 "setup_zone": "WAVEC_RUNNING_END",
                 "target_dir": "LONG",
                 "anchor_pivot": pc,
@@ -399,7 +400,7 @@ def _match_abc_5pivots(sub5: list[dict[str, Any]]) -> dict[str, Any] | None:
                 "labels": {
                     pa["idx"]: "(A)",
                     pb["idx"]: "(B)破低",
-                    pc["idx"]: "(C)奔跑",
+                    pc["idx"]: "(C)候選" if pc.get("confirmed_at") is None else "(C)奔跑",
                 },
                 "label_styles": {
                     pa["idx"]: "running",
@@ -407,7 +408,7 @@ def _match_abc_5pivots(sub5: list[dict[str, Any]]) -> dict[str, Any] | None:
                     pc["idx"]: "running",
                 },
                 "wave_dir": "DOWN",
-                "wave_name": "🔥 空方奔跑型ABC (C)浪尾(強勢擬空)",
+                "wave_name": "疑似空方奔跑型 ABC・C 浪上漲",
                 "setup_zone": "WAVEC_RUNNING_END",
                 "target_dir": "SHORT",
                 "anchor_pivot": pc,
@@ -1065,6 +1066,77 @@ def _recent_turns(pivots: list[dict[str, Any]], limit: int) -> list[dict[str, An
     ]
 
 
+def _daily_bias(bars: list[dict[str, Any]]) -> str:
+    """以圖表最新日 K（含盤中棒）計算，不依波浪假設或進場方向。"""
+    if len(bars) < 20:
+        return "日K資料不足"
+    closes = [float(b["close"]) for b in bars[-20:]]
+    ma5, ma20 = sum(closes[-5:]) / 5, sum(closes) / 20
+    if closes[-1] > ma5 > ma20:
+        return "日K偏多"
+    if closes[-1] < ma5 < ma20:
+        return "日K偏空"
+    return "日K整理"
+
+
+def _abc_segments(daily: list[dict[str, Any]], hourly: list[dict[str, Any]]) -> dict[str, Any]:
+    """只計算可對齊的標準 60 分 K 分段，不挑選或合併轉折來湊五波。"""
+    def matches(p: dict[str, Any], d: dict[str, Any]) -> bool:
+        if p["kind"] != d["kind"] or p["value"] != d["value"]:
+            return False
+        dt = datetime.fromtimestamp(p["time"], timezone(timedelta(hours=8)))
+        date = dt.date() + timedelta(days=int(dt.hour >= 15))
+        while date.weekday() >= 5:
+            date += timedelta(days=1)
+        return date.isoformat() == d["time"]
+
+    indices = []
+    for d in daily[-4:]:
+        hits = [i for i, p in enumerate(hourly) if matches(p, d)]
+        indices.append(hits[0] if len(hits) == 1 else None)
+    counts = []
+    for a, b in zip(indices, indices[1:]):
+        if a is None or b is None or a >= b:
+            counts.append(None)
+            continue
+        lo, hi = sorted((hourly[a]["value"], hourly[b]["value"]))
+        counts.append(b - a if all(lo <= p["value"] <= hi for p in hourly[a:b+1]) else None)
+    five = counts[-1] == 5 and _check_impulse_5(hourly[indices[-2]:indices[-1]+1])[0]
+    return {"segments": counts, "c_impulse": five}
+
+
+def _daily_wave(info: dict[str, Any]) -> dict[str, Any]:
+    names = {"EXPANDED": "擴張型", "ZIGZAG": "鋸齒型", "FLAT": "平台型"}
+    name = names.get(info.get("abc_type"))
+    if not name:
+        return info
+    c = info["anchor_pivot"]
+    move = "下跌" if c["kind"] == "L" else "上漲"
+    return {**info, "wave_name": f"疑似{name} ABC・C 浪{move}",
+            "labels": {**info["labels"], c["idx"]: "(C)候選"}}
+
+
+def _daily_c_status(daily: list[dict[str, Any]], hourly: list[dict[str, Any]],
+                    info: dict[str, Any]) -> dict[str, Any] | None:
+    # 正式確認時最新轉折已移到下一段，只追蹤前一個 C 點，避免把反彈當作 C。
+    current = info.get("setup_zone") in ("WAVEC_RUNNING_END", "WAVEC_END")
+    if not current:
+        if len(daily) < 6:
+            return None
+        daily = daily[:-1]
+        info = classify_wave_structure(daily, daily[-1]["value"])
+        if info.get("setup_zone") not in ("WAVEC_RUNNING_END", "WAVEC_END"):
+            return None
+    c = daily[-1]
+    return {
+        "current": current,
+        "state": _recent_turns(daily, 1)[0]["state"],
+        "direction": "DOWN" if c["kind"] == "L" else "UP",
+        "invalidation_price": info["invalidation_price"] if current and info["abc_type"] == "RUNNING" else None,
+        **(_abc_segments(daily, hourly) if current else {}),
+    }
+
+
 def analyze_all_timeframes(
     candles_by_tf: dict[str, list[dict[str, Any]]],
     live_price: float,
@@ -1075,6 +1147,9 @@ def analyze_all_timeframes(
     - 精細模式 (fine)：展開內部小波 (如 5-1~5-5)，同時自動回報母浪是否內含 5 小波竭盡警示
     """
     bars_1d = candles_by_tf.get("1d") or []
+    # 即時來源若未標記最後日棒是否收盤，保守等待下一根。不可修改來源資料。
+    if bars_1d and "partial" not in bars_1d[-1]:
+        bars_1d = [*bars_1d[:-1], {**bars_1d[-1], "partial": True}]
     bars_60m = candles_by_tf.get("60m") or []
     bars_5m = candles_by_tf.get("5m") or []
 
@@ -1095,12 +1170,8 @@ def analyze_all_timeframes(
 
     info_std = {tf: classify_wave_structure(pivs_std[tf], eff_price) for tf in ("1d", "60m", "5m")}
     info_fine = {tf: classify_wave_structure(pivs_fine[tf], eff_price) for tf in ("1d", "60m", "5m")}
-
-    day_bias = (
-        "日K偏多"
-        if info_std["1d"]["wave_dir"] == "UP"
-        else ("日K偏空" if info_std["1d"]["wave_dir"] == "DOWN" else "日K整理")
-    )
+    info_std["1d"] = _daily_wave(info_std["1d"])
+    info_fine["1d"] = _daily_wave(info_fine["1d"])
 
     step = 0
     direction: str | None = info_std["60m"].get("target_dir")
@@ -1119,7 +1190,8 @@ def analyze_all_timeframes(
         )
 
     entry_plan = {
-        "day_bias": day_bias,
+        "day_bias": _daily_bias(bars_1d),
+        "day_c": _daily_c_status(pivs_std["1d"], pivs_std["60m"], info_std["1d"]),
         "day_wave": info_std["1d"]["wave_name"],
         "h1_wave": info_std["60m"]["wave_name"],
         "h1_abc_type": info_std["60m"].get("abc_type"),

@@ -277,10 +277,10 @@
         return {
           abc_type: 'RUNNING',
           score: 96,
-          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)過高', [pc.idx]: '(C)奔跑' },
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)過高', [pc.idx]: pc.confirmed_at == null ? '(C)候選' : '(C)奔跑' },
           label_styles: { [pa.idx]: 'running', [pb.idx]: 'running', [pc.idx]: 'running' },
           wave_dir: 'UP',
-          wave_name: '🔥 多方奔跑型ABC (C)浪尾(強勢擬多)',
+          wave_name: '疑似多方奔跑型 ABC・C 浪下跌',
           setup_zone: 'WAVEC_RUNNING_END',
           target_dir: 'LONG',
           anchor_pivot: pc,
@@ -341,10 +341,10 @@
         return {
           abc_type: 'RUNNING',
           score: 96,
-          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)破低', [pc.idx]: '(C)奔跑' },
+          labels: { [pa.idx]: '(A)', [pb.idx]: '(B)破低', [pc.idx]: pc.confirmed_at == null ? '(C)候選' : '(C)奔跑' },
           label_styles: { [pa.idx]: 'running', [pb.idx]: 'running', [pc.idx]: 'running' },
           wave_dir: 'DOWN',
-          wave_name: '🔥 空方奔跑型ABC (C)浪尾(強勢擬空)',
+          wave_name: '疑似空方奔跑型 ABC・C 浪上漲',
           setup_zone: 'WAVEC_RUNNING_END',
           target_dir: 'SHORT',
           anchor_pivot: pc,
@@ -810,6 +810,10 @@
     return { step: 2, trigger: p1.value, stop: p0.value, detail: `5分K 小1-2完成，跌破 ${Math.round(p1.value)} 觸發做空` };
   }
 
+  function turnState(p) {
+    return !p.confirmed ? 'developing' : p.confirmed_at == null ? 'tentative' : 'confirmed';
+  }
+
   function buildOverlays(pivots, info, granularity = 'standard') {
     if (!pivots.length) return { confirmed_line: [], developing_line: [], markers: [], turns: [] };
     const maxPivots = granularity === 'fine' ? 32 : 16;
@@ -847,15 +851,77 @@
       });
     }
     // confirmed 保留原折線定義。末端較寬鬆的反向門檻及未收棒都只能暫時確認。
-    const turns = recent.map(({ time, value, kind, confirmed, confirmed_at }) => ({
-      time, value, kind, confirmed_at: confirmed_at ?? null,
-      state: !confirmed ? 'developing' : confirmed_at == null ? 'tentative' : 'confirmed',
+    const turns = recent.map(p => ({
+      time: p.time, value: p.value, kind: p.kind, confirmed_at: p.confirmed_at ?? null,
+      state: turnState(p),
     }));
     return { confirmed_line, developing_line, markers, turns };
   }
 
+  // 與圖表一樣，包含最新日棒。均線方向不參與進場判斷。
+  function dailyBias(bars) {
+    if (bars.length < 20) return '日K資料不足';
+    const closes = bars.slice(-20).map(b => Number(b.close));
+    const mean = arr => arr.reduce((sum, v) => sum + v, 0) / arr.length;
+    const ma5 = mean(closes.slice(-5)), ma20 = mean(closes);
+    if (closes.at(-1) > ma5 && ma5 > ma20) return '日K偏多';
+    if (closes.at(-1) < ma5 && ma5 < ma20) return '日K偏空';
+    return '日K整理';
+  }
+
+  // 標準 60 分 K 的轉折須唯一對齊同交易日的同一極值，不合併小波。
+  function abcSegments(daily, hourly) {
+    const indices = daily.slice(-4).map(d => {
+      const hits = [];
+      hourly.forEach((p, i) => {
+        if (p.kind === d.kind && p.value === d.value && tradingDay(p.time) === d.time) hits.push(i);
+      });
+      return hits.length === 1 ? hits[0] : null;
+    });
+    const segments = indices.slice(1).map((b, i) => {
+      const a = indices[i];
+      if (a == null || b == null || a >= b) return null;
+      const lo = Math.min(hourly[a].value, hourly[b].value);
+      const hi = Math.max(hourly[a].value, hourly[b].value);
+      return hourly.slice(a, b + 1).every(p => p.value >= lo && p.value <= hi) ? b - a : null;
+    });
+    const c_impulse = segments[2] === 5 && checkImpulse5(hourly.slice(indices[2], indices[3] + 1)).ok;
+    return { segments, c_impulse };
+  }
+
+  function dailyWave(info) {
+    const name = { EXPANDED: '擴張型', ZIGZAG: '鋸齒型', FLAT: '平台型' }[info.abc_type];
+    if (!name) return info;
+    const c = info.anchor_pivot;
+    const move = c.kind === 'L' ? '下跌' : '上漲';
+    return { ...info, wave_name: `疑似${name} ABC・C 浪${move}`,
+      labels: { ...info.labels, [c.idx]: '(C)候選' } };
+  }
+
+  function dailyCStatus(daily, hourly, info) {
+    const zones = ['WAVEC_RUNNING_END', 'WAVEC_END'];
+    const current = zones.includes(info.setup_zone);
+    if (!current) {
+      if (daily.length < 6) return null;
+      daily = daily.slice(0, -1);
+      info = classifyWaveStructure(daily, daily.at(-1).value);
+      if (!zones.includes(info.setup_zone)) return null;
+    }
+    const c = daily.at(-1);
+    return {
+      current,
+      state: turnState(c),
+      direction: c.kind === 'L' ? 'DOWN' : 'UP',
+      invalidation_price: current && info.abc_type === 'RUNNING' ? info.invalidation_price : null,
+      ...(current ? abcSegments(daily, hourly) : {}),
+    };
+  }
+
   function analyzeAllTimeframes(candlesByTf, livePrice) {
-    const b1d = candlesByTf['1d'] || [];
+    const b1d = (candlesByTf['1d'] || []).slice();
+    if (b1d.length && !('partial' in b1d.at(-1))) {
+      b1d[b1d.length - 1] = { ...b1d.at(-1), partial: true };
+    }
     const b60m = candlesByTf['60m'] || [];
     const b5m = candlesByTf['5m'] || [];
     const effPrice = livePrice || (b5m.length ? b5m.at(-1).close : 0);
@@ -872,19 +938,18 @@
     };
 
     const infoStd = {
-      '1d': classifyWaveStructure(pivsStd['1d'], effPrice),
+      '1d': dailyWave(classifyWaveStructure(pivsStd['1d'], effPrice)),
       '60m': classifyWaveStructure(pivsStd['60m'], effPrice),
       '5m': classifyWaveStructure(pivsStd['5m'], effPrice),
     };
     const infoFine = {
-      '1d': classifyWaveStructure(pivsFine['1d'], effPrice),
+      '1d': dailyWave(classifyWaveStructure(pivsFine['1d'], effPrice)),
       '60m': classifyWaveStructure(pivsFine['60m'], effPrice),
       '5m': classifyWaveStructure(pivsFine['5m'], effPrice),
     };
 
     const i1d = infoStd['1d'];
     const i60m = infoStd['60m'];
-    const dayBias = i1d.wave_dir === 'UP' ? '日K偏多' : i1d.wave_dir === 'DOWN' ? '日K偏空' : '日K整理';
     let step = 0, trigger = null, stop = null;
     let detail = '60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾・奔跑型），觀望等待';
     const dir = i60m.target_dir;
@@ -898,7 +963,8 @@
     }
 
     const entry_plan = {
-      day_bias: dayBias,
+      day_bias: dailyBias(b1d),
+      day_c: dailyCStatus(pivsStd['1d'], pivsStd['60m'], i1d),
       day_wave: i1d.wave_name,
       h1_wave: i60m.wave_name,
       h1_abc_type: i60m.abc_type,

@@ -9,7 +9,7 @@
     src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"
     onerror="this.onerror=null;this.src='https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';"
   ></script>
-  <script src="./cloud_engine.js?v=20261212b"></script>
+  <script src="./cloud_engine.js?v=20261212c"></script>
   <script src="./replay.js?v=20261212a"></script>
   <script src="./replay_ui.js?v=20261212a"></script>
   <link rel="stylesheet" href="./replay.css?v=20261212a">
@@ -396,6 +396,11 @@
       border-color: rgba(192, 132, 252, 0.45);
     }
 
+    .wave-tag[hidden] { display: none; }
+    #wp-day.bull { color: var(--tw-up); border-color: #92302e; }
+    #wp-day.bear { color: var(--tw-down); border-color: #166541; }
+    #wp-segments { color: #b6c5dd; font-size: 0.75rem; }
+
     .wave-tag.running {
       background: rgba(34, 211, 238, 0.16);
       color: #67e8f9;
@@ -594,7 +599,11 @@
 
       <div id="wave-panel" class="wave-panel">
         <div class="wave-left-tags">
-          <span id="wp-day" class="wave-tag">日K: --</span>
+          <span id="wp-day" class="wave-tag" title="最新日K價格高於5日均線且5日均線高於20日均線為偏多，反向為偏空，其餘為整理">日K --</span>
+          <span id="wp-structure" class="wave-tag"></span>
+          <span id="wp-reversal" class="wave-tag sub-warn" hidden></span>
+          <span id="wp-invalid" class="wave-tag" hidden></span>
+          <span id="wp-segments" hidden></span>
           <span id="wp-h1" class="wave-tag primary">60分K主浪: --</span>
           <span id="wp-cur" class="wave-tag">本圖: --</span>
           <span id="wp-sub" class="wave-tag" style="display: none;"></span>
@@ -879,14 +888,41 @@
       const plan = activePack.entry_plan;
       const dayEl = document.getElementById('wp-day');
       const h1El = document.getElementById('wp-h1');
-      dayEl.textContent = `${plan.day_bias || '日K'} (${plan.day_wave || '--'})`;
-      dayEl.className = `wave-tag${(plan.day_wave || '').includes('奔跑') ? ' running' : ''}`;
+      dayEl.textContent = plan.day_bias || '日K --';
+      dayEl.className = 'wave-tag ' + (plan.day_bias === '日K偏多' ? 'bull' : plan.day_bias === '日K偏空' ? 'bear' : '');
+      const structure = document.getElementById('wp-structure');
+      const reversal = document.getElementById('wp-reversal');
+      const invalid = document.getElementById('wp-invalid');
+      const segments = document.getElementById('wp-segments');
+      const c = plan.day_c;
+      structure.textContent = plan.day_wave || '--';
+      structure.className = c?.current ? 'wave-tag running' : 'wave-tag';
+      reversal.hidden = !c;
+      invalid.hidden = c?.invalidation_price == null;
+      segments.hidden = !c?.current || currentTf !== '1d';
+      if (c) {
+        reversal.textContent = c.state === 'confirmed' ? '前一 C 點轉折已確認'
+          : c.state === 'tentative' ? 'C 點暫定・反轉未確認' : '反轉未確認';
+        reversal.className = c.state === 'confirmed' ? 'wave-tag sub-info' : 'wave-tag sub-warn';
+        if (!invalid.hidden) {
+          const limit = c.direction === 'DOWN' ? '≤' : '≥';
+          invalid.textContent = `日K型態失效 ${limit} ${fmtNum(c.invalidation_price)}`;
+        }
+        if (!segments.hidden) {
+          const counts = c.segments.map((n, i) => 'ABC'[i] + (n == null ? ' —' : ` ${n} 段`)).join('、');
+          const check = c.segments.includes(null) ? '轉折無法對齊'
+            : c.invalidation_price != null && c.c_impulse && c.segments[0] === 3 && c.segments[1] === 3 ? '符合 3-3-5 初篩'
+            : c.c_impulse ? 'C 符合五波初篩' : 'C 五波未確認';
+          segments.textContent = `60分K 細分｜${counts}・${check}`;
+          segments.title = '依日K標準浪位統計60分K標準轉折，未合併子浪。— 表示資料不足或極值不一致。';
+        }
+      }
 
       h1El.textContent = `60分K: ${plan.h1_wave || '--'}`;
       h1El.className = `wave-tag ${(plan.h1_wave || '').includes('奔跑') ? 'running' : 'primary'}`;
 
       const curTag = document.getElementById('wp-cur');
-      if (currentTf === '60m' && waveGranularity === 'standard') {
+      if (currentTf !== '5m' && waveGranularity === 'standard') {
         curTag.style.display = 'none';
       } else {
         curTag.style.display = 'inline-flex';

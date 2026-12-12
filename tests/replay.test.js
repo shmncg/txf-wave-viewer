@@ -17,6 +17,65 @@ const session = R.create({
 }, 'day', Infinity);
 const i = session.indexAt(at('10:00'));
 
+// 固定的合成日棒，末段採用 35,933 → 42,541 → 36,180 的案例。
+const prices = [...Array(20).fill(39000), 33719, 40900, 35933, 42541, 40800, 39000, 38900, 38000, 36180];
+const point = (time, close) => ({ time, close, open: close, high: close, low: close });
+const days = values => values.map((v,j) => point('2026-12-' + String(j+1).padStart(2,'0'),v));
+const dailyPack = (bars, hours=[]) => window.CloudEngine.analysis.analyzeAllTimeframes(
+  { '1d': bars, '60m': hours }, bars.at(-1).close)['1d'];
+
+test('daily MA trend is independent of running flat direction and entry', () => {
+  for (const mirror of [false,true]) {
+    const flip = v => mirror ? 80000-v : v;
+    const pack = dailyPack(days(prices.map(flip)));
+    const p = pack.entry_plan;
+    assert.equal(p.day_bias, mirror ? '日K偏多' : '日K偏空');
+    assert.match(p.day_wave, mirror ? /疑似空方.*C 浪上漲/ : /疑似多方.*C 浪下跌/);
+    assert.equal(p.day_c.invalidation_price, flip(35933));
+    assert.equal(p.day_c.state, 'developing');
+    assert.equal(pack.markers.at(-1).text, '(C)候選');
+    assert.doesNotMatch(pack.granularities.fine.tf_wave_name, /強勢擬/);
+    assert.equal(p.step, 0);
+    assert.equal(p.stop_price, null);
+    assert.deepEqual(p.day_c.segments,[null,null,null]);
+    const touched = dailyPack(days([...prices,35933].map(flip))).entry_plan;
+    assert.doesNotMatch(touched.day_wave, /奔跑|擬翻/);
+    assert.equal(touched.day_c?.invalidation_price ?? null, null);
+  }
+  assert.equal(dailyPack(days(prices.slice(0,19))).entry_plan.day_bias,'日K資料不足');
+  assert.equal(dailyPack(days(prices.slice(0,20))).entry_plan.day_bias,'日K整理');
+});
+
+test('an open or unspecified last daily candle cannot confirm the prior C pivot', () => {
+  const bars = days([...prices,40000]);
+  for (const partial of [undefined,true,false]) {
+    if (partial !== undefined) bars.at(-1).partial = partial;
+    const pack = dailyPack(bars);
+    assert.equal(pack.entry_plan.day_c.current,false);
+    assert.equal(pack.entry_plan.day_c.state,partial === false ? 'confirmed' : 'tentative');
+    assert.equal(pack.turns.at(-2).state,pack.entry_plan.day_c.state);
+    assert.equal(bars.at(-1).partial,partial);
+  }
+});
+
+test('only aligned 60m pivots count, and five segments alone do not prove an impulse', () => {
+  const bars = days(prices);
+  const hour = (day,h,v) => point(R.parse('2026-12-'+day+'T'+h+':00'),v);
+  const hours = [hour(21,10,33719),hour(22,10,40900),hour(22,12,38000),
+    hour(23,10,39500),hour(23,12,35933),hour(23,17,39500),hour(24,10,38000),
+    hour(24,12,42541),hour(25,10,40408),hour(25,12,41176),hour(28,10,38281),
+    hour(28,12,39736),hour(29,10,36180)];
+  const check = () => dailyPack(bars,hours).entry_plan.day_c;
+  assert.deepEqual(check().segments,[3,3,5]);
+  assert.equal(check().c_impulse,true);
+  assert.equal(check().state,'developing');
+  hours[11] = hour(28,12,41000);
+  assert.equal(check().segments[2],5);
+  assert.equal(check().c_impulse,false);
+  hours[9] = hour(25,12,42587);
+  assert.equal(check().segments[2],null);
+});
+
 test('12/11 09:55 → 10:00 → 10:15 → close; rewind and compare', async () => {
   const start = session.at(i);
   const get = f => R.snapshot(f, '5m', 'standard');

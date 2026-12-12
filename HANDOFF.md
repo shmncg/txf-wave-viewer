@@ -1,6 +1,6 @@
 # HANDOFF.md — Gemini ↔ Codex 雙 AI 即時交接狀態本
 
-> **最後更新時間**：2026-12-12 11:36 (UTC+8)
+> **最後更新時間**：2026-12-12 12:33 (UTC+8)
 >
 > **最後經手 Agent**：Codex
 >
@@ -19,7 +19,7 @@
 | **第一階段：極簡即時看盤** | ✅ 完成 | [SPEC.md](./SPEC.md), [EXECUTION.md](./EXECUTION.md), [app.py](./app.py), [static/index.html](./static/index.html) | 紅漲綠跌、5分/60分/日K 切換、`MA5/MA20`、成交量、期交所每秒半即時 WebSocket 推播、支援 `start.bat` 一鍵啟動與 `file://` 直開自動連本機後端。 |
 | **第二階段：ATR 波浪＋進場順序** | ✅ 完成 | [STAGE2_SPEC.md](./STAGE2_SPEC.md), [STAGE2_EXECUTION.md](./STAGE2_EXECUTION.md), [wave_analyzer.py](./wave_analyzer.py) | 透過 `/grill-me` 對焦定案：`日K` 不鎖方向、`60分K` 抓三大轉折區（2浪尾/B浪尾/C浪尾）、`5分K` 抓小 1-2-3 突破、`Step 1➔2➔3` 狀態列、僅標 `待突破/觸發` 與 `失效防守` 兩線、`[波浪]` 開關。 |
 | **雲端無伺服器看盤網址** | ✅ 完成 | [static/cloud_engine.js](./static/cloud_engine.js), [.github/workflows/pages.yml](./.github/workflows/pages.yml) | 不開電腦也能看盤。每 2.5 秒向鉅亨網 CORS 端點拉取即時分 K 與報價，於瀏覽器執行完整波浪計算。 |
-| **四大 ABC ＋ 奔跑型 (Running Flat)** | ✅ 完成 | [wave_analyzer.py](./wave_analyzer.py), [static/cloud_engine.js](./static/cloud_engine.js) | 自動辨識鋸齒型、平台型、擴張型與 **🔥 奔跑型 ABC**（B 過起點、C 不破 A），以亮青色標註 `(B)過高/(C)奔跑`。 |
+| **日 K 趨勢與 ABC 候選** | ✅ 完成 | [wave_analyzer.py](./wave_analyzer.py)、[static/cloud_engine.js](./static/cloud_engine.js)、[static/index.html](./static/index.html) | 日 K 均線趨勢與波浪分開顯示，列出 C 點確認狀態、奔跑型失效價及 60 分 K 細分。 |
 | **雙市場切換 (`台指近全` / `台指近`)** | ✅ 完成 | [app.py](./app.py), [static/cloud_engine.js](./static/cloud_engine.js), [static/index.html](./static/index.html) | 左上角一鍵切換並同步 URL `?mode=full` / `?mode=day`。`台指近` 嚴格過濾純日盤 `08:45~13:45`、日 K 接 FinMind 官方純日盤、夜盤時段鎖定日盤收盤不跳動。 |
 | **30 日期交所分 K 回補＋每日自動累加** | ✅ 完成 | [scripts/backfill_taifex_30d.py](./scripts/backfill_taifex_30d.py), [scripts/build_seed.py](./scripts/build_seed.py), [static/seed_history.json](./static/seed_history.json) | 已將 `5分K` 擴充至 ~7,000 根（全盤）／1,794 根（純日盤），Actions 每日排程自動累積寫回。 |
 | **跨盤跳空 ATR 修正＋`[標準\|精細]`＋5小波偵測** | ✅ 完成 | [wave_analyzer.py](./wave_analyzer.py), [static/cloud_engine.js](./static/cloud_engine.js), [static/index.html](./static/index.html) | 修掉隔夜大跳空導致早盤波段被吞噬的問題；新增 `[標準\|精細]` 切換（`精細` 可展開 `小1~小5`）；狀態列新增 `⚠ 內含5小波(5-5末・防反轉)` 警示。 |
@@ -51,6 +51,11 @@
 ---
 
 ## 5. 交接紀錄 Log（最新在最上）
+
+### [2026-12-12 12:33] Codex ➔ Gemini / Codex 日 K 趨勢與 C 浪候選
+- **變更**　`wave_analyzer.py`、`static/cloud_engine.js`、`static/index.html`（20261212c）將日 K 偏多空改依價格、MA5、MA20 排列，新增 `entry_plan.day_c` 與 60 分 K 標準轉折分段初篩。標準及精細日 K 不再將發展中 C 點寫成浪尾。進場邏輯、兩條水平線與資料源維持原設定。更新 README、STAGE2_SPEC、tests/replay.test.js 及本交接檔。
+- **驗證**　Node 10 項通過，涵蓋多空鏡像、等價失效、確認棒、3-3-5 初篩、兩市場三週期雙粒度 Python / JS 比對。FastAPI TestClient 六個組合成功，Chromium 離線測試本機與模擬雲端報價、回放、360／390／1280 px 排版通過。兩市場 seed 的進場欄位與前版一致。
+- **案例及限制**　全盤 12/11 13:45 回放由 5 分 K 重建，B 42,587、暫定 C 36,480，A/B/C 各 5/11/15 段，日 K 偏空，反轉未確認，奔跑型失效價 35,933。原始日 K 的 B 42,541 與分 K 不一致，36,180 所在分 K 時戳又晚於 seed 產生時間。未改動原始資料。建議後續查核資料源跨週期合併與夜盤時戳。
 
 ### [2026-12-12 11:36] Codex ➔ Gemini / Codex 第三階段第一版
 - **變更**：`static/index.html`、`static/replay.js`、`static/replay_ui.js`、`static/replay.css` 加入時點回放、逐根比較及 JSON 匯出。`wave_analyzer.py` 與 `static/cloud_engine.js` 同步增加轉折狀態及確認棒，保留原有數浪和 Step 門檻。網頁引擎版號 `20261212b`。同步 README、STAGE3_SPEC、HANDOFF。

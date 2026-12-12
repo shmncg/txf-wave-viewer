@@ -52,7 +52,10 @@ pip install -r requirements.txt
 ├── SPEC.md               # 第一階段需求與架構規格書
 ├── EXECUTION.md          # 第一階段執行計畫與驗收紀錄
 ├── STAGE2_SPEC.md        # 第二階段波浪定位與進場順序規格書
-└── STAGE2_EXECUTION.md   # 第二階段執行計畫與驗收紀錄
+├── STAGE2_EXECUTION.md   # 第二階段執行計畫與驗收紀錄
+├── AGENTS.md             # Gemini / Codex 共用專案規範
+├── HANDOFF.md            # Gemini ↔ Codex 雙 AI 即時交接狀態本
+└── .agents/skills/       # 雙 AI 共用交接與雙端同步技能流程
 ```
 
 > **免責聲明**：本專案僅供技術研究與看盤視覺化輔助，不構成任何投資買賣建議，期貨交易請自行審慎評估風險。

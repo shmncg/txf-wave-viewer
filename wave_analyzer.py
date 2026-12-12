@@ -13,18 +13,40 @@ ATR_MULTIPLIERS: dict[str, float] = {
     "5m": 2.0,
 }
 
+ATR_MULTIPLIERS_BY_GRAN: dict[str, dict[str, float]] = {
+    "standard": {"1d": 1.5, "60m": 1.8, "5m": 2.0},
+    "fine": {"1d": 0.85, "60m": 1.0, "5m": 1.1},
+}
 
-def compute_atr_series(bars: list[dict[str, Any]], period: int = 14) -> list[float]:
-    """計算每根 K 棒對應之平滑 ATR(14) 序列。"""
+EXPECTED_BAR_SEC: dict[str, int] = {
+    "5m": 300,
+    "60m": 3600,
+}
+
+
+def compute_atr_series(bars: list[dict[str, Any]], period: int = 14, tf: str = "5m") -> list[float]:
+    """
+    計算每根 K 棒對應之平滑 ATR(14) 序列。
+    針對 5分K / 60分K 若遇到隔夜或盤間跳空（間隔超過 1.5 倍週期），改以當根真實高低差 (H-L) 計算，
+    避免大跳空撐大 ATR 導致開盤後的真實波段轉折被忽略。
+    """
     n = len(bars)
     if n == 0:
         return []
 
+    expected_sec = EXPECTED_BAR_SEC.get(tf)
     trs: list[float] = []
     for i, b in enumerate(bars):
         h = float(b["high"])
         l = float(b["low"])
-        if i == 0:
+        is_session_gap = (
+            i > 0
+            and expected_sec is not None
+            and isinstance(b.get("time"), int)
+            and isinstance(bars[i - 1].get("time"), int)
+            and (b["time"] - bars[i - 1]["time"] > expected_sec * 1.5)
+        )
+        if i == 0 or is_session_gap:
             tr = h - l
         else:
             prev_c = float(bars[i - 1]["close"])
@@ -45,9 +67,14 @@ def compute_atr_series(bars: list[dict[str, Any]], period: int = 14) -> list[flo
     return atrs
 
 
-def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
+def extract_swings(
+    bars: list[dict[str, Any]],
+    tf: str,
+    granularity: str = "standard",
+) -> list[dict[str, Any]]:
     """
     以 ATR 動態門檻提取嚴格高低交替且時間遞增的波段轉折點 (ZigZag Pivots)。
+    granularity: "standard" (標準主浪) 或 "fine" (精細子浪)
     回傳元素格式:
       { "idx": int, "time": int|str, "value": float, "kind": "H"|"L", "confirmed": bool, "atr": float }
     """
@@ -55,8 +82,9 @@ def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
     if n < 5:
         return []
 
-    mult = ATR_MULTIPLIERS.get(tf, 1.8)
-    atrs = compute_atr_series(bars, period=14)
+    mult_map = ATR_MULTIPLIERS_BY_GRAN.get(granularity, ATR_MULTIPLIERS)
+    mult = mult_map.get(tf, 1.8)
+    atrs = compute_atr_series(bars, period=14, tf=tf)
 
     pivots: list[dict[str, Any]] = []
     direction = 0  # 1: 尋找高點(上升段), -1: 尋找低點(下降段)
@@ -147,6 +175,7 @@ def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
                 cand_h_idx = i
 
     # 附加末端正在發展中的極值點 (confirmed=False)
+    tail_factor = min(0.85, mult * 0.6)
     if pivots:
         last_idx = pivots[-1]["idx"]
         if direction == 1 and cand_h_idx > last_idx:
@@ -166,7 +195,7 @@ def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
                 if float(bars[j]["low"]) < tail_low:
                     tail_low = float(bars[j]["low"])
                     tail_low_idx = j
-            if tail_low_idx > cand_h_idx and (cand_h - tail_low) >= 0.85 * atrs[-1]:
+            if tail_low_idx > cand_h_idx and (cand_h - tail_low) >= tail_factor * atrs[-1]:
                 pivots[-1]["confirmed"] = True
                 pivots.append(
                     {
@@ -196,7 +225,7 @@ def extract_swings(bars: list[dict[str, Any]], tf: str) -> list[dict[str, Any]]:
                 if float(bars[j]["high"]) > tail_high:
                     tail_high = float(bars[j]["high"])
                     tail_high_idx = j
-            if tail_high_idx > cand_l_idx and (tail_high - cand_l) >= 0.85 * atrs[-1]:
+            if tail_high_idx > cand_l_idx and (tail_high - cand_l) >= tail_factor * atrs[-1]:
                 pivots[-1]["confirmed"] = True
                 pivots.append(
                     {
@@ -730,36 +759,150 @@ def classify_wave_structure(pivots: list[dict[str, Any]], live_price: float) -> 
     return best_match
 
 
-def _augment_historical_abc_labels(
+def _format_label_for_granularity(lbl: str, granularity: str) -> str:
+    if granularity != "fine":
+        return lbl
+    repl = (
+        ("(1)", "小1"), ("(2)", "小2"), ("(3)", "小3"), ("(4)", "小4"), ("(5)", "小5"),
+        ("(A)", "小A"), ("(B)", "小B"), ("(C)", "小C"),
+    )
+    out = lbl
+    for src, dst in repl:
+        if out.startswith(src):
+            out = dst + out[len(src):]
+            break
+    return out
+
+
+def _augment_historical_labels(
     recent_pivots: list[dict[str, Any]],
     active_labels: dict[int, str],
     active_styles: dict[int, str],
+    max_extra_sets: int = 1,
 ) -> tuple[dict[int, str], dict[int, str]]:
     """
-    在目前畫面可見的近期轉折點中，額外標出已完成且不與當下浪位重疊的歷史 ABC / 奔跑型 ABC，
-    方便使用者直接在圖上復盤辨識 ABC 波與奔跑型結構。
+    在目前畫面可見的近期轉折點中，挑選分數最高且互不重疊的歷史 5浪推動結構與 ABC / 奔跑型結構，
+    避免尾端相鄰轉折點被低分 ABC 誤切而吃掉完整的 5浪推動結構。
     """
     labels = dict(active_labels)
     styles = dict(active_styles)
     min_active_idx = min(labels.keys()) if labels else 10**9
-    added_sets = 0
 
-    k = len(recent_pivots) - 5
-    while k >= 0 and added_sets < 1:
-        window = recent_pivots[k : k + 5]
-        # 僅標註位於當前活躍標記左側、不重疊的最近一組歷史 ABC / 奔跑型，維持畫面極簡不雜亂
-        if window[4]["idx"] < min_active_idx and all(p["idx"] not in labels for p in window[2:]):
-            matched = _match_abc_5pivots(window)
-            if matched:
-                labels.update(matched["labels"])
-                styles.update(matched.get("label_styles") or {})
-                min_active_idx = window[2]["idx"]
-                added_sets += 1
-                k -= 3
-                continue
-        k -= 1
+    candidates: list[dict[str, Any]] = []
+    m = len(recent_pivots)
+
+    # 1. 收集所有不與當前活躍浪重疊的 6 點完整 5 浪推動結構 (score: 100 ~ 135)
+    for end_pos in range(5, m):
+        win6 = recent_pivots[end_pos - 5 : end_pos + 1]
+        if win6[5]["idx"] >= min_active_idx:
+            continue
+        ok5, _, imp_score = _check_impulse_5(win6)
+        if ok5:
+            candidates.append(
+                {
+                    "score": imp_score + end_pos * 0.01,  # 同分時優先靠右近期結構
+                    "start_pos": end_pos - 4,  # P1 起算標記位 (P0 為起漲/起跌共接點)
+                    "end_pos": end_pos,
+                    "labels": {p["idx"]: f"({num})" for num, p in enumerate(win6[1:], start=1)},
+                    "styles": {},
+                }
+            )
+
+    # 2. 收集所有不與當前活躍浪重疊的 5 點 ABC / 奔跑型結構 (score: 89 ~ 96)
+    for end_pos in range(4, m):
+        win5 = recent_pivots[end_pos - 4 : end_pos + 1]
+        if win5[4]["idx"] >= min_active_idx:
+            continue
+        matched = _match_abc_5pivots(win5)
+        if matched:
+            candidates.append(
+                {
+                    "score": matched["score"] + end_pos * 0.01,
+                    "start_pos": end_pos - 2,  # PA 起算標記位
+                    "end_pos": end_pos,
+                    "labels": matched["labels"],
+                    "styles": matched.get("label_styles") or {},
+                }
+            )
+
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+    used_positions: set[int] = set()
+    added_sets = 0
+    for cand in candidates:
+        if added_sets >= max_extra_sets:
+            break
+        span = range(cand["start_pos"], cand["end_pos"] + 1)
+        if any(pos in used_positions for pos in span):
+            continue
+        if any(recent_pivots[pos]["idx"] in labels for pos in span):
+            continue
+        labels.update(cand["labels"])
+        styles.update(cand["styles"])
+        used_positions.update(span)
+        added_sets += 1
 
     return labels, styles
+
+
+def detect_subwave_exhaustion(
+    pivs_std: list[dict[str, Any]],
+    pivs_fine: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """
+    掃描當前「標準主浪」最後一段內部之「精細子浪」，偵測是否已走至第 3/4/5 小波（尤其 5-1~5-5 末段衰竭）。
+    不增加圖面線條，僅於狀態列提供精簡提示。
+    """
+    if len(pivs_std) < 2 or len(pivs_fine) < 3:
+        return None
+
+    mother_start = pivs_std[-2]
+    mother_end = pivs_std[-1]
+    leg_dir = "UP" if mother_end["value"] > mother_start["value"] else "DOWN"
+
+    sub_pivs = [p for p in pivs_fine if p["idx"] >= mother_start["idx"]]
+    if not sub_pivs:
+        return None
+
+    # 若母浪起點與子浪首點之間仍有交替缺口，補齊起點以形成完整子浪計數基準
+    if sub_pivs[0]["idx"] > mother_start["idx"] and sub_pivs[0]["kind"] != mother_start["kind"]:
+        sub_pivs = [mother_start] + sub_pivs
+
+    if len(sub_pivs) >= 6:
+        for start_i in (len(sub_pivs) - 6, 0):
+            if start_i < 0:
+                continue
+            win6 = sub_pivs[start_i : start_i + 6]
+            ok5, imp_dir, _ = _check_impulse_5(win6)
+            if ok5 and imp_dir == leg_dir:
+                return {
+                    "count": 5,
+                    "exhausted": True,
+                    "label": "⚠ 內含5小波(5-5末・防反轉)",
+                }
+
+    m = len(sub_pivs)
+    if m == 5:
+        v = [p["value"] for p in sub_pivs]
+        if (leg_dir == "UP" and sub_pivs[0]["kind"] == "L" and v[1] > v[0] and v[2] > v[0] and v[3] > v[1] and v[4] > v[2]) or (
+            leg_dir == "DOWN" and sub_pivs[0]["kind"] == "H" and v[1] < v[0] and v[2] < v[0] and v[3] < v[1] and v[4] < v[2]
+        ):
+            return {"count": 4, "exhausted": False, "label": "子浪: 小4整理(待第5小波)"}
+
+    if m == 4:
+        v = [p["value"] for p in sub_pivs]
+        if (leg_dir == "UP" and sub_pivs[0]["kind"] == "L" and v[1] > v[0] and v[2] > v[0] and v[3] > v[1]) or (
+            leg_dir == "DOWN" and sub_pivs[0]["kind"] == "H" and v[1] < v[0] and v[2] < v[0] and v[3] < v[1]
+        ):
+            return {"count": 3, "exhausted": False, "label": "子浪: 小3主段推進"}
+
+    if m == 3:
+        v = [p["value"] for p in sub_pivs]
+        if (leg_dir == "UP" and sub_pivs[0]["kind"] == "L" and v[1] > v[0] and v[0] < v[2] < v[1]) or (
+            leg_dir == "DOWN" and sub_pivs[0]["kind"] == "H" and v[1] < v[0] and v[1] < v[2] < v[0]
+        ):
+            return {"count": 2, "exhausted": False, "label": "子浪: 小1-2啟動"}
+
+    return None
 
 
 def _find_5m_small_123(
@@ -852,11 +995,14 @@ def _find_5m_small_123(
 def _build_chart_overlays_for_tf(
     pivots: list[dict[str, Any]],
     wave_info: dict[str, Any],
-    max_pivots: int = 16,
+    granularity: str = "standard",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """將近期波段轉折點轉為前端虛線折線與浪位標籤（奔跑型 ABC 以亮青色高亮顯示）。"""
     if not pivots:
         return [], [], []
+
+    max_pivots = 32 if granularity == "fine" else 16
+    max_extra_sets = 3 if granularity == "fine" else 1
 
     recent = pivots[-max_pivots:]
     confirmed_pts = [p for p in recent if p["confirmed"]]
@@ -869,24 +1015,26 @@ def _build_chart_overlays_for_tf(
             {"time": recent[-1]["time"], "value": recent[-1]["value"]},
         ]
 
-    labels_map, styles_map = _augment_historical_abc_labels(
+    labels_map, styles_map = _augment_historical_labels(
         recent,
         wave_info.get("labels") or {},
         wave_info.get("label_styles") or {},
+        max_extra_sets=max_extra_sets,
     )
 
     markers: list[dict[str, Any]] = []
     for p in recent:
-        lbl = labels_map.get(p["idx"])
-        if not lbl:
+        raw_lbl = labels_map.get(p["idx"])
+        if not raw_lbl:
             continue
+        lbl = _format_label_for_granularity(raw_lbl, granularity)
         style = styles_map.get(p["idx"], "")
         if style == "running" or "奔跑" in lbl:
             color = "#22d3ee"  # 亮青色突顯奔跑型強勢 ABC
-        elif lbl.startswith("(A)") or lbl.startswith("(B)") or lbl.startswith("(C)"):
+        elif raw_lbl.startswith("(A)") or raw_lbl.startswith("(B)") or raw_lbl.startswith("(C)"):
             color = "#f59e0b"  # 琥珀金色標示一般 ABC 修正波
         else:
-            color = "#c084fc"  # 亮紫色標示 (1)~(5) 推動浪
+            color = "#38bdf8" if granularity == "fine" else "#c084fc"  # 精細子浪用天藍、標準主浪用亮紫
         markers.append(
             {
                 "time": p["time"],
@@ -904,7 +1052,11 @@ def analyze_all_timeframes(
     candles_by_tf: dict[str, list[dict[str, Any]]],
     live_price: float,
 ) -> dict[str, dict[str, Any]]:
-    """一次完成 1d / 60m / 5m 三週期波浪運算（含奔跑型 ABC）與跨週期 Step 1~3 進場順序評估。"""
+    """
+    一次完成 1d / 60m / 5m 三週期波浪運算：
+    - 標準模式 (standard)：主結構與 Step 1~3 進場順序基準
+    - 精細模式 (fine)：展開內部小波 (如 5-1~5-5)，同時自動回報母浪是否內含 5 小波竭盡警示
+    """
     bars_1d = candles_by_tf.get("1d") or []
     bars_60m = candles_by_tf.get("60m") or []
     bars_5m = candles_by_tf.get("5m") or []
@@ -913,27 +1065,37 @@ def analyze_all_timeframes(
     if eff_price <= 0 and bars_5m:
         eff_price = float(bars_5m[-1]["close"])
 
-    pivs_1d = extract_swings(bars_1d, "1d")
-    pivs_60m = extract_swings(bars_60m, "60m")
-    pivs_5m = extract_swings(bars_5m, "5m")
+    pivs_std = {
+        "1d": extract_swings(bars_1d, "1d", "standard"),
+        "60m": extract_swings(bars_60m, "60m", "standard"),
+        "5m": extract_swings(bars_5m, "5m", "standard"),
+    }
+    pivs_fine = {
+        "1d": extract_swings(bars_1d, "1d", "fine"),
+        "60m": extract_swings(bars_60m, "60m", "fine"),
+        "5m": extract_swings(bars_5m, "5m", "fine"),
+    }
 
-    info_1d = classify_wave_structure(pivs_1d, eff_price)
-    info_60m = classify_wave_structure(pivs_60m, eff_price)
-    info_5m = classify_wave_structure(pivs_5m, eff_price)
+    info_std = {tf: classify_wave_structure(pivs_std[tf], eff_price) for tf in ("1d", "60m", "5m")}
+    info_fine = {tf: classify_wave_structure(pivs_fine[tf], eff_price) for tf in ("1d", "60m", "5m")}
 
-    day_bias = "日K偏多" if info_1d["wave_dir"] == "UP" else ("日K偏空" if info_1d["wave_dir"] == "DOWN" else "日K整理")
+    day_bias = (
+        "日K偏多"
+        if info_std["1d"]["wave_dir"] == "UP"
+        else ("日K偏空" if info_std["1d"]["wave_dir"] == "DOWN" else "日K整理")
+    )
 
     step = 0
-    direction: str | None = info_60m.get("target_dir")
+    direction: str | None = info_std["60m"].get("target_dir")
     trigger_price: float | None = None
     stop_price: float | None = None
     detail_msg = "60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾・奔跑型），觀望等待"
 
-    if info_60m.get("setup_zone") and direction in ("LONG", "SHORT"):
-        anchor = info_60m.get("anchor_pivot") or {}
+    if info_std["60m"].get("setup_zone") and direction in ("LONG", "SHORT"):
+        anchor = info_std["60m"].get("anchor_pivot") or {}
         step, trigger_price, stop_price, detail_msg = _find_5m_small_123(
             bars_5m=bars_5m,
-            pivots_5m=pivs_5m,
+            pivots_5m=pivs_std["5m"],
             target_dir=direction,
             anchor_60m_time=anchor.get("time", 0),
             live_price=eff_price,
@@ -941,10 +1103,10 @@ def analyze_all_timeframes(
 
     entry_plan = {
         "day_bias": day_bias,
-        "day_wave": info_1d["wave_name"],
-        "h1_wave": info_60m["wave_name"],
-        "h1_abc_type": info_60m.get("abc_type"),
-        "setup_zone": info_60m.get("setup_zone"),
+        "day_wave": info_std["1d"]["wave_name"],
+        "h1_wave": info_std["60m"]["wave_name"],
+        "h1_abc_type": info_std["60m"].get("abc_type"),
+        "setup_zone": info_std["60m"].get("setup_zone"),
         "step": step,
         "direction": direction,
         "trigger_price": trigger_price,
@@ -953,19 +1115,35 @@ def analyze_all_timeframes(
     }
 
     out: dict[str, dict[str, Any]] = {}
-    for tf, (pivs, info) in (
-        ("1d", (pivs_1d, info_1d)),
-        ("60m", (pivs_60m, info_60m)),
-        ("5m", (pivs_5m, info_5m)),
-    ):
-        confirmed_line, developing_line, markers = _build_chart_overlays_for_tf(pivs, info)
-        out[tf] = {
-            "confirmed_line": confirmed_line,
-            "developing_line": developing_line,
-            "markers": markers,
-            "tf_wave_name": info["wave_name"],
-            "tf_abc_type": info.get("abc_type"),
+    for tf in ("1d", "60m", "5m"):
+        sub_note = detect_subwave_exhaustion(pivs_std[tf], pivs_fine[tf])
+        c_std, d_std, m_std = _build_chart_overlays_for_tf(pivs_std[tf], info_std[tf], "standard")
+        c_fine, d_fine, m_fine = _build_chart_overlays_for_tf(pivs_fine[tf], info_fine[tf], "fine")
+
+        std_pack = {
+            "confirmed_line": c_std,
+            "developing_line": d_std,
+            "markers": m_std,
+            "tf_wave_name": info_std[tf]["wave_name"],
+            "tf_abc_type": info_std[tf].get("abc_type"),
+            "subwave_note": sub_note,
             "entry_plan": entry_plan,
+        }
+        fine_pack = {
+            "confirmed_line": c_fine,
+            "developing_line": d_fine,
+            "markers": m_fine,
+            "tf_wave_name": f"精細子浪: {info_fine[tf]['wave_name']}",
+            "tf_abc_type": info_fine[tf].get("abc_type"),
+            "subwave_note": sub_note,
+            "entry_plan": entry_plan,
+        }
+        out[tf] = {
+            **std_pack,
+            "granularities": {
+                "standard": std_pack,
+                "fine": fine_pack,
+            },
         }
     return out
 

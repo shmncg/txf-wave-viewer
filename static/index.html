@@ -9,7 +9,7 @@
     src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"
     onerror="this.onerror=null;this.src='https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';"
   ></script>
-  <script src="./cloud_engine.js?v=20261211c"></script>
+  <script src="./cloud_engine.js?v=20261212a"></script>
   <style>
     :root {
       color-scheme: dark;
@@ -243,6 +243,42 @@
       box-shadow: 0 0 6px #c084fc;
     }
 
+    .gran-switcher {
+      display: inline-flex;
+      background-color: var(--bg-main);
+      padding: 2px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      gap: 2px;
+    }
+
+    .gran-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 5px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .gran-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .gran-btn.active[data-gran="standard"] {
+      background-color: rgba(168, 85, 247, 0.24);
+      color: #e9d5ff;
+    }
+
+    .gran-btn.active[data-gran="fine"] {
+      background-color: rgba(56, 189, 248, 0.24);
+      color: #bae6fd;
+    }
+
     .tf-switcher {
       display: inline-flex;
       background-color: var(--bg-main);
@@ -363,6 +399,18 @@
       border-color: rgba(34, 211, 238, 0.65);
     }
 
+    .wave-tag.sub-warn {
+      background: rgba(245, 158, 11, 0.2);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.65);
+    }
+
+    .wave-tag.sub-info {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+
     .steps-bar {
       display: flex;
       align-items: center;
@@ -467,6 +515,11 @@
           <span>波浪</span>
         </button>
 
+        <div class="gran-switcher" role="group" aria-label="波浪粒度切換">
+          <button type="button" class="gran-btn active" data-gran="standard" title="標準主浪結構與進場定位">標準</button>
+          <button type="button" class="gran-btn" data-gran="fine" title="精細子浪顯微鏡：展開內部小1~小5 (如5-1~5-5)">精細</button>
+        </div>
+
         <nav class="tf-switcher" aria-label="K線週期切換">
           <button type="button" class="tf-btn active" data-tf="5m">5分K</button>
           <button type="button" class="tf-btn" data-tf="60m">60分K</button>
@@ -493,6 +546,7 @@
           <span id="wp-day" class="wave-tag">日K: --</span>
           <span id="wp-h1" class="wave-tag primary">60分K主浪: --</span>
           <span id="wp-cur" class="wave-tag">本圖: --</span>
+          <span id="wp-sub" class="wave-tag" style="display: none;"></span>
         </div>
         <div class="wave-right-steps">
           <div class="steps-bar">
@@ -532,6 +586,7 @@
     let currentMode = initParams.get('mode') === 'day' ? 'day' : 'full';
     let currentTf = '5m';
     let showWave = localStorage.getItem('txf_show_wave') !== '0';
+    let waveGranularity = localStorage.getItem('txf_wave_gran') === 'fine' ? 'fine' : 'standard';
     let latestOverlays = null;
 
     let rawBars = [];
@@ -724,14 +779,21 @@
         clearActionPriceLines();
         return;
       }
-      const nextKey = `${plan.direction}|${plan.trigger_price}|${plan.stop_price}`;
+      const nextKey = `${plan.step}|${plan.direction}|${plan.trigger_price}|${plan.stop_price}`;
       if (nextKey === lastActionLinesKey) return;
 
       clearActionPriceLines();
       lastActionLinesKey = nextKey;
 
       if (plan.trigger_price) {
-        const dirText = plan.direction === 'SHORT' ? '空單觸發' : '多單觸發';
+        const dirText =
+          plan.step >= 3
+            ? plan.direction === 'SHORT'
+              ? '★空單觸發'
+              : '★多單觸發'
+            : plan.direction === 'SHORT'
+            ? '待跌破空'
+            : '待突破多';
         triggerPriceLine = candleSeries.createPriceLine({
           price: Number(plan.trigger_price),
           color: '#eab308',
@@ -753,15 +815,15 @@
       }
     }
 
-    function renderWavePanel(overlays) {
+    function renderWavePanel(activePack) {
       const panel = document.getElementById('wave-panel');
-      if (!showWave || !overlays || !overlays.entry_plan) {
+      if (!showWave || !activePack || !activePack.entry_plan) {
         panel.classList.add('hidden');
         return;
       }
       panel.classList.remove('hidden');
 
-      const plan = overlays.entry_plan;
+      const plan = activePack.entry_plan;
       const dayEl = document.getElementById('wp-day');
       const h1El = document.getElementById('wp-h1');
       dayEl.textContent = `${plan.day_bias || '日K'} (${plan.day_wave || '--'})`;
@@ -771,14 +833,24 @@
       h1El.className = `wave-tag ${(plan.h1_wave || '').includes('奔跑') ? 'running' : 'primary'}`;
 
       const curTag = document.getElementById('wp-cur');
-      if (currentTf === '60m') {
+      if (currentTf === '60m' && waveGranularity === 'standard') {
         curTag.style.display = 'none';
       } else {
         curTag.style.display = 'inline-flex';
-        const tfLabel = currentTf === '5m' ? '5分K' : '日K';
-        const curName = overlays.tf_wave_name || '--';
+        const tfLabel = currentTf === '5m' ? '5分K' : currentTf === '60m' ? '60分K' : '日K';
+        const curName = activePack.tf_wave_name || '--';
         curTag.textContent = `本圖(${tfLabel}): ${curName}`;
         curTag.className = `wave-tag${curName.includes('奔跑') ? ' running' : ''}`;
+      }
+
+      const subTag = document.getElementById('wp-sub');
+      const subNote = activePack.subwave_note;
+      if (subNote && subNote.label) {
+        subTag.style.display = 'inline-flex';
+        subTag.textContent = subNote.label;
+        subTag.className = `wave-tag ${subNote.exhausted ? 'sub-warn' : 'sub-info'}`;
+      } else {
+        subTag.style.display = 'none';
       }
 
       const sp1 = document.getElementById('sp-1');
@@ -818,11 +890,20 @@
       }
     }
 
+    function resolveActiveWavePack(overlays) {
+      if (!overlays) return null;
+      if (overlays.granularities && overlays.granularities[waveGranularity]) {
+        return overlays.granularities[waveGranularity];
+      }
+      return overlays;
+    }
+
     function applyWaveOverlays(overlays) {
       if (overlays) {
         latestOverlays = overlays;
       }
-      if (!showWave || !latestOverlays) {
+      const activePack = resolveActiveWavePack(latestOverlays);
+      if (!showWave || !activePack) {
         waveConfirmedSeries.setData([]);
         waveDevelopingSeries.setData([]);
         candleSeries.setMarkers([]);
@@ -831,31 +912,38 @@
         return;
       }
 
-      const cLine = (latestOverlays.confirmed_line || []).map((p) => ({
+      waveConfirmedSeries.applyOptions({
+        color: waveGranularity === 'fine' ? 'rgba(56, 189, 248, 0.85)' : 'rgba(192, 132, 252, 0.88)',
+      });
+
+      const cLine = (activePack.confirmed_line || []).map((p) => ({
         time: toChartTime(p.time, currentTf),
         value: p.value,
       }));
-      const dLine = (latestOverlays.developing_line || []).map((p) => ({
+      const dLine = (activePack.developing_line || []).map((p) => ({
         time: toChartTime(p.time, currentTf),
         value: p.value,
       }));
       waveConfirmedSeries.setData(cLine);
       waveDevelopingSeries.setData(dLine);
 
-      const markers = (latestOverlays.markers || []).map((m) => ({
+      const markers = (activePack.markers || []).map((m) => ({
         ...m,
         time: toChartTime(m.time, currentTf),
       }));
       candleSeries.setMarkers(markers);
 
-      updateActionPriceLines(latestOverlays.entry_plan);
-      renderWavePanel(latestOverlays);
+      updateActionPriceLines(activePack.entry_plan);
+      renderWavePanel(activePack);
     }
 
     function syncWaveToggleUI() {
       const btn = document.getElementById('wave-toggle-btn');
       btn.classList.toggle('active', showWave);
       btn.setAttribute('aria-pressed', showWave ? 'true' : 'false');
+      document.querySelectorAll('.gran-btn').forEach((gBtn) => {
+        gBtn.classList.toggle('active', showWave && gBtn.dataset.gran === waveGranularity);
+      });
       applyWaveOverlays(latestOverlays);
     }
 
@@ -863,6 +951,18 @@
       showWave = !showWave;
       localStorage.setItem('txf_show_wave', showWave ? '1' : '0');
       syncWaveToggleUI();
+    });
+
+    document.querySelectorAll('.gran-btn').forEach((gBtn) => {
+      gBtn.addEventListener('click', () => {
+        waveGranularity = gBtn.dataset.gran === 'fine' ? 'fine' : 'standard';
+        localStorage.setItem('txf_wave_gran', waveGranularity);
+        if (!showWave) {
+          showWave = true;
+          localStorage.setItem('txf_show_wave', '1');
+        }
+        syncWaveToggleUI();
+      });
     });
 
     function renderQuoteHeader(q) {

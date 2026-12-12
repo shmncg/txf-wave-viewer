@@ -12,7 +12,11 @@
   const FINMIND_DAY_1D_URL = (startDate) =>
     `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanFuturesDaily&data_id=TX&start_date=${encodeURIComponent(startDate)}`;
 
-  const ATR_MULT = { '1d': 1.5, '60m': 1.8, '5m': 2.0 };
+  const ATR_MULT_BY_GRAN = {
+    standard: { '1d': 1.5, '60m': 1.8, '5m': 2.0 },
+    fine: { '1d': 0.85, '60m': 1.0, '5m': 1.1 },
+  };
+  const EXPECTED_BAR_SEC = { '5m': 300, '60m': 3600 };
 
   const cloudState = {
     candles: {
@@ -130,15 +134,23 @@
 
   // ==================== 波浪定位 (1-5 / 四大 ABC 含奔跑型) 與 Step 1->2->3 引擎 ====================
 
-  function computeAtrSeries(bars, period = 14) {
+  function computeAtrSeries(bars, period = 14, tf = '5m') {
     const n = bars.length;
     if (!n) return [];
+    const expectedSec = EXPECTED_BAR_SEC[tf];
     const trs = new Array(n);
     for (let i = 0; i < n; i++) {
       const h = Number(bars[i].high);
       const l = Number(bars[i].low);
-      if (i === 0) trs[i] = h - l;
-      else {
+      const isGap =
+        i > 0 &&
+        expectedSec &&
+        typeof bars[i].time === 'number' &&
+        typeof bars[i - 1].time === 'number' &&
+        bars[i].time - bars[i - 1].time > expectedSec * 1.5;
+      if (i === 0 || isGap) {
+        trs[i] = h - l;
+      } else {
         const pc = Number(bars[i - 1].close);
         trs[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
       }
@@ -158,11 +170,12 @@
     return atrs;
   }
 
-  function extractSwings(bars, tf) {
+  function extractSwings(bars, tf, granularity = 'standard') {
     const n = bars.length;
     if (n < 5) return [];
-    const mult = ATR_MULT[tf] || 1.8;
-    const atrs = computeAtrSeries(bars, 14);
+    const multMap = ATR_MULT_BY_GRAN[granularity] || ATR_MULT_BY_GRAN.standard;
+    const mult = multMap[tf] || 1.8;
+    const atrs = computeAtrSeries(bars, 14, tf);
     const pivots = [];
     let dir = 0;
     let chIdx = 0, ch = Number(bars[0].high);
@@ -201,13 +214,14 @@
     if (pivots.length) {
       const lastIdx = pivots.at(-1).idx;
       const lastAtr = atrs.at(-1);
+      const tailFactor = Math.min(0.85, mult * 0.6);
       if (dir === 1 && chIdx > lastIdx) {
         pivots.push({ idx: chIdx, time: bars[chIdx].time, value: ch, kind: 'H', confirmed: false, atr: atrs[chIdx] });
         let tlIdx = chIdx, tl = ch;
         for (let j = chIdx + 1; j < n; j++) {
           if (bars[j].low < tl) { tl = bars[j].low; tlIdx = j; }
         }
-        if (tlIdx > chIdx && ch - tl >= 0.85 * lastAtr) {
+        if (tlIdx > chIdx && ch - tl >= tailFactor * lastAtr) {
           pivots.at(-1).confirmed = true;
           pivots.push({ idx: tlIdx, time: bars[tlIdx].time, value: tl, kind: 'L', confirmed: false, atr: atrs[tlIdx] });
         }
@@ -217,7 +231,7 @@
         for (let j = clIdx + 1; j < n; j++) {
           if (bars[j].high > th) { th = bars[j].high; thIdx = j; }
         }
-        if (thIdx > clIdx && th - cl >= 0.85 * lastAtr) {
+        if (thIdx > clIdx && th - cl >= tailFactor * lastAtr) {
           pivots.at(-1).confirmed = true;
           pivots.push({ idx: thIdx, time: bars[thIdx].time, value: th, kind: 'H', confirmed: false, atr: atrs[thIdx] });
         }
@@ -621,27 +635,121 @@
     return best;
   }
 
-  function augmentHistoricalAbcLabels(recentPivots, activeLabels, activeStyles) {
+  function formatLabelForGranularity(lbl, granularity) {
+    if (granularity !== 'fine') return lbl;
+    const map = [
+      ['(1)', '小1'], ['(2)', '小2'], ['(3)', '小3'], ['(4)', '小4'], ['(5)', '小5'],
+      ['(A)', '小A'], ['(B)', '小B'], ['(C)', '小C'],
+    ];
+    for (const [src, dst] of map) {
+      if (lbl.startsWith(src)) return dst + lbl.slice(src.length);
+    }
+    return lbl;
+  }
+
+  function augmentHistoricalLabels(recentPivots, activeLabels, activeStyles, maxExtraSets = 1) {
     const labels = { ...activeLabels };
     const styles = { ...activeStyles };
     const keys = Object.keys(labels).map(Number);
-    let minActiveIdx = keys.length ? Math.min(...keys) : 1e9;
-    let added = 0;
+    const minActiveIdx = keys.length ? Math.min(...keys) : 1e9;
+    const candidates = [];
+    const m = recentPivots.length;
 
-    for (let k = recentPivots.length - 5; k >= 0 && added < 1; k--) {
-      const win = recentPivots.slice(k, k + 5);
-      if (win[4].idx < minActiveIdx && win.slice(2).every((p) => !(p.idx in labels))) {
-        const matched = matchAbc5Pivots(win);
-        if (matched) {
-          Object.assign(labels, matched.labels);
-          Object.assign(styles, matched.label_styles || {});
-          minActiveIdx = win[2].idx;
-          added++;
-          k -= 2;
+    for (let endPos = 5; endPos < m; endPos++) {
+      const win6 = recentPivots.slice(endPos - 5, endPos + 1);
+      if (win6[5].idx >= minActiveIdx) continue;
+      const imp = checkImpulse5(win6);
+      if (imp.ok) {
+        const lbls = {};
+        for (let i = 1; i <= 5; i++) lbls[win6[i].idx] = `(${i})`;
+        candidates.push({
+          score: imp.score + endPos * 0.01,
+          startPos: endPos - 4,
+          endPos,
+          labels: lbls,
+          styles: {},
+        });
+      }
+    }
+
+    for (let endPos = 4; endPos < m; endPos++) {
+      const win5 = recentPivots.slice(endPos - 4, endPos + 1);
+      if (win5[4].idx >= minActiveIdx) continue;
+      const matched = matchAbc5Pivots(win5);
+      if (matched) {
+        candidates.push({
+          score: matched.score + endPos * 0.01,
+          startPos: endPos - 2,
+          endPos,
+          labels: matched.labels,
+          styles: matched.label_styles || {},
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const used = new Set();
+    let added = 0;
+    for (const cand of candidates) {
+      if (added >= maxExtraSets) break;
+      let conflict = false;
+      for (let pos = cand.startPos; pos <= cand.endPos; pos++) {
+        if (used.has(pos) || recentPivots[pos].idx in labels) {
+          conflict = true;
+          break;
+        }
+      }
+      if (conflict) continue;
+      Object.assign(labels, cand.labels);
+      Object.assign(styles, cand.styles);
+      for (let pos = cand.startPos; pos <= cand.endPos; pos++) used.add(pos);
+      added++;
+    }
+    return { labels, styles };
+  }
+
+  function detectSubwaveExhaustion(pivsStd, pivsFine) {
+    if (pivsStd.length < 2 || pivsFine.length < 3) return null;
+    const motherStart = pivsStd.at(-2);
+    const motherEnd = pivsStd.at(-1);
+    const legDir = motherEnd.value > motherStart.value ? 'UP' : 'DOWN';
+
+    let subPivs = pivsFine.filter((p) => p.idx >= motherStart.idx);
+    if (!subPivs.length) return null;
+    if (subPivs[0].idx > motherStart.idx && subPivs[0].kind !== motherStart.kind) {
+      subPivs = [motherStart, ...subPivs];
+    }
+
+    if (subPivs.length >= 6) {
+      const starts = [subPivs.length - 6, 0];
+      for (const si of starts) {
+        if (si < 0) continue;
+        const win6 = subPivs.slice(si, si + 6);
+        const imp = checkImpulse5(win6);
+        if (imp.ok && imp.dir === legDir) {
+          return { count: 5, exhausted: true, label: '⚠ 內含5小波(5-5末・防反轉)' };
         }
       }
     }
-    return { labels, styles };
+
+    const m = subPivs.length;
+    const v = subPivs.map((p) => p.value);
+    if (m === 5) {
+      const upOk = legDir === 'UP' && subPivs[0].kind === 'L' && v[1] > v[0] && v[2] > v[0] && v[3] > v[1] && v[4] > v[2];
+      const dnOk = legDir === 'DOWN' && subPivs[0].kind === 'H' && v[1] < v[0] && v[2] < v[0] && v[3] < v[1] && v[4] < v[2];
+      if (upOk || dnOk) return { count: 4, exhausted: false, label: '子浪: 小4整理(待第5小波)' };
+    }
+    if (m === 4) {
+      const upOk = legDir === 'UP' && subPivs[0].kind === 'L' && v[1] > v[0] && v[2] > v[0] && v[3] > v[1];
+      const dnOk = legDir === 'DOWN' && subPivs[0].kind === 'H' && v[1] < v[0] && v[2] < v[0] && v[3] < v[1];
+      if (upOk || dnOk) return { count: 3, exhausted: false, label: '子浪: 小3主段推進' };
+    }
+    if (m === 3) {
+      const upOk = legDir === 'UP' && subPivs[0].kind === 'L' && v[1] > v[0] && v[0] < v[2] && v[2] < v[1];
+      const dnOk = legDir === 'DOWN' && subPivs[0].kind === 'H' && v[1] < v[0] && v[1] < v[2] && v[2] < v[0];
+      if (upOk || dnOk) return { count: 2, exhausted: false, label: '子浪: 小1-2啟動' };
+    }
+    return null;
   }
 
   function find5mSmall123(bars5m, pivs5m, targetDir, anchorTime, livePrice) {
@@ -699,9 +807,11 @@
     return { step: 2, trigger: p1.value, stop: p0.value, detail: `5分K 小1-2完成，跌破 ${Math.round(p1.value)} 觸發做空` };
   }
 
-  function buildOverlays(pivots, info) {
+  function buildOverlays(pivots, info, granularity = 'standard') {
     if (!pivots.length) return { confirmed_line: [], developing_line: [], markers: [] };
-    const recent = pivots.slice(-16);
+    const maxPivots = granularity === 'fine' ? 32 : 16;
+    const maxExtraSets = granularity === 'fine' ? 3 : 1;
+    const recent = pivots.slice(-maxPivots);
     const confirmed_line = recent.filter((p) => p.confirmed).map((p) => ({ time: p.time, value: p.value }));
     const developing_line =
       recent.length >= 2 && !recent.at(-1).confirmed
@@ -710,15 +820,21 @@
             { time: recent.at(-1).time, value: recent.at(-1).value },
           ]
         : [];
-    const { labels, styles } = augmentHistoricalAbcLabels(recent, info.labels || {}, info.label_styles || {});
+    const { labels, styles } = augmentHistoricalLabels(
+      recent,
+      info.labels || {},
+      info.label_styles || {},
+      maxExtraSets
+    );
     const markers = [];
     for (const p of recent) {
-      const lbl = labels[p.idx];
-      if (!lbl) continue;
+      const rawLbl = labels[p.idx];
+      if (!rawLbl) continue;
+      const lbl = formatLabelForGranularity(rawLbl, granularity);
       const st = styles[p.idx] || '';
-      let color = '#c084fc';
+      let color = granularity === 'fine' ? '#38bdf8' : '#c084fc';
       if (st === 'running' || lbl.includes('奔跑')) color = '#22d3ee';
-      else if (lbl.startsWith('(A)') || lbl.startsWith('(B)') || lbl.startsWith('(C)')) color = '#f59e0b';
+      else if (rawLbl.startsWith('(A)') || rawLbl.startsWith('(B)') || rawLbl.startsWith('(C)')) color = '#f59e0b';
       markers.push({
         time: p.time,
         position: p.kind === 'H' ? 'aboveBar' : 'belowBar',
@@ -736,21 +852,37 @@
     const b5m = candlesByTf['5m'] || [];
     const effPrice = livePrice || (b5m.length ? b5m.at(-1).close : 0);
 
-    const p1d = extractSwings(b1d, '1d');
-    const p60m = extractSwings(b60m, '60m');
-    const p5m = extractSwings(b5m, '5m');
+    const pivsStd = {
+      '1d': extractSwings(b1d, '1d', 'standard'),
+      '60m': extractSwings(b60m, '60m', 'standard'),
+      '5m': extractSwings(b5m, '5m', 'standard'),
+    };
+    const pivsFine = {
+      '1d': extractSwings(b1d, '1d', 'fine'),
+      '60m': extractSwings(b60m, '60m', 'fine'),
+      '5m': extractSwings(b5m, '5m', 'fine'),
+    };
 
-    const i1d = classifyWaveStructure(p1d, effPrice);
-    const i60m = classifyWaveStructure(p60m, effPrice);
-    const i5m = classifyWaveStructure(p5m, effPrice);
+    const infoStd = {
+      '1d': classifyWaveStructure(pivsStd['1d'], effPrice),
+      '60m': classifyWaveStructure(pivsStd['60m'], effPrice),
+      '5m': classifyWaveStructure(pivsStd['5m'], effPrice),
+    };
+    const infoFine = {
+      '1d': classifyWaveStructure(pivsFine['1d'], effPrice),
+      '60m': classifyWaveStructure(pivsFine['60m'], effPrice),
+      '5m': classifyWaveStructure(pivsFine['5m'], effPrice),
+    };
 
+    const i1d = infoStd['1d'];
+    const i60m = infoStd['60m'];
     const dayBias = i1d.wave_dir === 'UP' ? '日K偏多' : i1d.wave_dir === 'DOWN' ? '日K偏空' : '日K整理';
     let step = 0, trigger = null, stop = null;
     let detail = '60分K 未達三大轉折區（2浪尾／B浪尾／C浪尾・奔跑型），觀望等待';
     const dir = i60m.target_dir;
 
     if (i60m.setup_zone && (dir === 'LONG' || dir === 'SHORT')) {
-      const res = find5mSmall123(b5m, p5m, dir, i60m.anchor_pivot ? i60m.anchor_pivot.time : 0, effPrice);
+      const res = find5mSmall123(b5m, pivsStd['5m'], dir, i60m.anchor_pivot ? i60m.anchor_pivot.time : 0, effPrice);
       step = res.step;
       trigger = res.trigger;
       stop = res.stop;
@@ -771,16 +903,25 @@
     };
 
     const out = {};
-    for (const [tf, pivs, info] of [
-      ['1d', p1d, i1d],
-      ['60m', p60m, i60m],
-      ['5m', p5m, i5m],
-    ]) {
-      out[tf] = {
-        ...buildOverlays(pivs, info),
-        tf_wave_name: info.wave_name,
-        tf_abc_type: info.abc_type,
+    for (const tf of ['1d', '60m', '5m']) {
+      const subNote = detectSubwaveExhaustion(pivsStd[tf], pivsFine[tf]);
+      const stdPack = {
+        ...buildOverlays(pivsStd[tf], infoStd[tf], 'standard'),
+        tf_wave_name: infoStd[tf].wave_name,
+        tf_abc_type: infoStd[tf].abc_type,
+        subwave_note: subNote,
         entry_plan,
+      };
+      const finePack = {
+        ...buildOverlays(pivsFine[tf], infoFine[tf], 'fine'),
+        tf_wave_name: `精細子浪: ${infoFine[tf].wave_name}`,
+        tf_abc_type: infoFine[tf].abc_type,
+        subwave_note: subNote,
+        entry_plan,
+      };
+      out[tf] = {
+        ...stdPack,
+        granularities: { standard: stdPack, fine: finePack },
       };
     }
     return out;

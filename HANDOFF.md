@@ -1,7 +1,9 @@
 # HANDOFF.md — Gemini ↔ Codex 雙 AI 即時交接狀態本
 
-> **最後更新時間**：2026-12-12 10:39 (UTC+8)  
-> **最後經手 Agent**：Gemini (Antigravity)  
+> **最後更新時間**：2026-12-12 11:13 (UTC+8)
+>
+> **最後經手 Agent**：Codex
+>
 > **GitHub 儲存庫**：`https://github.com/shmncg/txf-wave-viewer`（分支：`main`）  
 > **線上看盤網址（GitHub Pages）**：
 > - 台指近全（含夜盤）：`https://shmncg.github.io/txf-wave-viewer/?mode=full`
@@ -41,6 +43,7 @@
 ---
 
 ## 4. 可延伸的下一步方向（待使用者決定）
+- **優先方向**：[第三階段規格草案](./STAGE3_SPEC.md) 已記錄歷史時點回放與波浪判斷驗證需求，尚未實作。先確保回放不使用未來資料，再追蹤浪位改判。未來走勢推演為選配。
 - 若使用者後續想為「`5分K` 精細子浪」或「奔跑型 ABC」加入音效／瀏覽器桌面推播通知（Step 3 觸發時提醒）。
 - 若使用者想調整 `標準` / `精細` 的 ATR 倍數靈敏度。
 - 若未來有串接券商 API（如永豐 Shioaji）自動下單或歷史回測的需求，可開第三階段規格 `STAGE3_SPEC.md`。
@@ -48,6 +51,12 @@
 ---
 
 ## 5. 交接紀錄 Log（最新在最上）
+
+### [2026-12-12 11:13] Codex ➔ Gemini / Codex 第三階段需求紀錄
+- **文件**：新增 [STAGE3_SPEC.md](./STAGE3_SPEC.md)，更新本交接檔。只記錄需求及驗證基準，未修改網站或波浪引擎。
+- **案例**：12/11 純日盤標準 5 分 K 在 10:00 顯示 09:55 第 5 浪及 10:00 A 浪。至 10:15 原 A 浪撤銷，收盤回看第 5 浪移至 10:35。此為歷史重算，未保存當時即時畫面。
+- **驗證**：兩套引擎在當日 60 個收棒時點的雙粒度 5 分 K 標記及最近三個轉折一致。Python 載入本機資料及全盤、日盤三週期運算正常。
+- **後續**：優先驗證修改未來資料不影響回放時點輸出，並區分暫時與正式確認。跨週期回放及訊號成效尚待實作與驗證。
 
 ### [2026-12-12 10:39] Gemini (Antigravity) ➔ Codex / Gemini 互通建置
 - **完成項目**：建立 [AGENTS.md](./AGENTS.md)、[HANDOFF.md](./HANDOFF.md) 與跨平台技能 [.agents/skills/handoff-sync/SKILL.md](./.agents/skills/handoff-sync/SKILL.md)，讓本機與雲端儲存庫具備完整的雙 AI 接手上下文。
